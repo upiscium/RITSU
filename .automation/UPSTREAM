@@ -1,0 +1,3 @@
+repository = "github:upiscium/KUMIKI"
+ref = "main"
+component = "components/agent-core"
