@@ -15,3 +15,6 @@ dev = [
 
 [tool.mypy]
 exclude = [".direnv", ".venv"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

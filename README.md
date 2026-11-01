@@ -2,7 +2,7 @@
 
 **Autonomous Operations & Capability Hub** — ローカルを制御プレーンとする、個人向けの常駐自動化・ツール連携基盤。
 
-> **Status: Bootstrap / Design only.** KUMIKI/KAGARI の Python 開発環境を初期化した段階です。Scheduler、Tool Hub、Discord Bot、外部サービス連携、Home Lab 制御はまだ実装されていません。
+> **Status: Core v0.1 in development.** Capability Registry / Tool Contract のオフライン実装は作業中です。Scheduler、Policy Gate、Discord Bot、外部サービス連携、Home Lab 制御はまだ利用できません。旧 Agent Core v3 は Project から退役させ、KAGARI v0.1.0 の外付け限定 Work Unit プロファイルを採用します。
 
 ## Purpose
 
@@ -17,6 +17,46 @@ RITSU は、スケジュールや外部イベントをきっかけに情報収�
 クラウド LLM は情報収集・推論・コーディングなどの**停止許容な処理**に使えますが、ジョブ状態・認可・監査・Home Lab 監視の基本動作はクラウドに依存させません。
 
 ## Design contracts
+
+### Offline Capability Registry
+
+`src.capability_registry` provides explicit in-memory declarations only. Registry
+operations never invoke a provider, resolve a URL, open a path, or execute a
+command. Every definition has a stable ID and semantic version (versions coexist),
+provider, description, operation, effect, resource and permission scopes, and
+input/output object schemas. Duplicate ID/version pairs fail with
+`DUPLICATE_CAPABILITY`; lookup, deterministic listing, and per-version disable
+are explicit operations. Disabled definitions remain discoverable in `list`,
+but `lookup`, `validate_call`, and `validate_output` reject them with `DISABLED`.
+`validate_call` validates arguments only; `validate_output(id, version, value,
+provenance_ref=None)` independently validates supplied output data and returns a
+serializable success/error envelope. Neither API invokes a provider or executes
+anything. Provenance is an optional reference string, not evidence of trust.
+
+The deliberately supported schema subset is fail-closed: object schemas with
+`properties`, `required`, and explicit `additionalProperties: false`; primitive
+string, integer, number, and boolean values; recursively nested objects and
+arrays; and optional nonempty, type-correct, unique `enum` lists. Schemas reject
+unknown keywords at every depth, references (`$ref`/`$dynamicRef` included),
+non-JSON values, and excessive nesting. Identity, effect, scope, and metadata
+are checked at declaration time. Failures use `RegistryError.code` or a
+`CapabilityResult.error_code` (including `NOT_FOUND`, `DISABLED`,
+`INVALID_SCHEMA`, `INVALID_INPUT`, and `INVALID_VALUE`). These checks validate
+declared shape only: they are not authorization, sanitization, URL/path policy,
+or provider execution. For example, a declared string containing a URL is just
+data; an undeclared `url`, `command`, or `path` property is rejected.
+
+```python
+result = registry.validate_output("inventory.inspect", "1.0.0", {"count": 4}, "record:42")
+if result.ok:
+    print(result.to_json())
+```
+
+Envelope serialization rejects non-finite or non-JSON-safe data deterministically;
+success requires no error code and failure requires one. No schema or result
+content is interpreted as permission to perform an operation. Successful output
+results retain a detached, recursively immutable snapshot; `to_json()` serializes
+that snapshot as ordinary JSON data.
 
 - [Vision / Scope](docs/VISION.md)
 - [Architecture](docs/ARCHITECTURE.md)
@@ -40,7 +80,7 @@ direnv を使わない場合:
 nix develop --no-update-lock-file --command just project::check
 ```
 
-以後の変更は、`AGENTS.md` と `.automation/INIT.md` の KAGARI ワークフローに従い、Issue と独立した Task worktree を使用します。
+以後の変更では Project に埋め込んだ旧 Agent Core v3 の Task/worktree/Just API は使用しません。KAGARI v0.1.0 は検証済みの不変 Nix パッケージとして外付け導入し、承認済みの範囲で通常の Git Project から独立した no-remote Work Unit を使います。各 Job のモデル実行には新しい foreground TTY の Human Grant が必要で、KAGARI は元の Project のファイル変更・Commit・Push・PR・Merge を自動実施しません。成果物のGit統合は別途検証・承認します。正式なパッケージ契約は [KUMIKI v0.1.0 Release](https://github.com/upiscium/KUMIKI/releases/tag/v0.1.0) を参照してください。
 
 ## Scope boundaries
 
