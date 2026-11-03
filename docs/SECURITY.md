@@ -33,6 +33,15 @@ RITSU の Policy Engine は Model / SUZKA / OpenCode とは独立した確定的
 9. 認証なしの開発 API / Web UI を外部ネットワークに露出しない。
 10. 緊急停止・設定の取り消し・ログ監査・失敗後復帰を設計に含める。
 
+## KAGARI v0.1.0への移行とOpenCode境界
+
+- **唯一サポートする開発実行経路:** 公開されたKAGARI v0.1.0の検証済み不変Nixパッケージが生成する、外部の独立・full-history・no-remote Git Work Unit。新しいTaskごとにパッケージ・Project・TaskSpecへ結び付いたローカルforeground-terminal Human Grantを取り直す。旧v3のTask/Grantを再利用しない。
+- **非サポート:** RITSUのチェックアウトを直接対象とする非管理OpenCode Agent/Task実行。旧Agent Core v3の`.automation/**`や`.opencode/**`は退役対象だが、それに付随していたOpenCodeの権限制限を無言で消してはならない。
+- リポジトリ内の新しい`opencode.json`は**v3とは独立したfail-closed保護設定**とする。既定の`ritsu-no-direct-execution`は編集・Shell・Task・Web・ファイル参照のツールを持たず、既存の`build`と`plan`を無効化する。Rootの`task`・`edit`・`bash`・`external_directory`なども`deny`とする。旧v3のオーケストレーションや実行権限は復活させない。
+- KAGARIの正規`prepare-task`はこの`task: deny`を検出すると、別個の`NATIVE_TASK_PERMISSION`承認を要求する。Task準備や`doctor`の成功だけではHuman承認、実モデル実行、Product適用を意味しない。承認を省略・流用しない。
+- **保証の限界:** 上記は既定の直接実行を制限するOpenCode構成であり、OSサンドボックス・同一UIDの敵対プロセス封じ込め・`OPENCODE_CONFIG`などの設定上書き・任意のグローバルAgent選択を防ぐものではない。外部のKAGARI GAも`production_activation=false`かつ内側のNativeコンポーネントは`TEST_ONLY_UNQUALIFIED`。一切の実環境Tool使用許可を本設定から推論しない。
+- 既存の汚れた旧v3 Task #2 Worktreeと証拠・Git管理記録は、正確なMerge後の別途承認済み退役手順が整うまで維持する。`git worktree remove --force`や手動`.git/worktrees`削除で代用しない。
+
 ## Home Lab / CVE response
 
 - 初期は Proxmox 等からの情報取得・CVE 情報と資産構成の照合・更新提案まで。

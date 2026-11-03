@@ -82,6 +82,8 @@ nix develop --no-update-lock-file --command just project::check
 
 以後の変更では Project に埋め込んだ旧 Agent Core v3 の Task/worktree/Just API は使用しません。KAGARI v0.1.0 は検証済みの不変 Nix パッケージとして外付け導入し、承認済みの範囲で通常の Git Project から独立した no-remote Work Unit を使います。各 Job のモデル実行には新しい foreground TTY の Human Grant が必要で、KAGARI は元の Project のファイル変更・Commit・Push・PR・Merge を自動実施しません。成果物のGit統合は別途検証・承認します。正式なパッケージ契約は [KUMIKI v0.1.0 Release](https://github.com/upiscium/KUMIKI/releases/tag/v0.1.0) を参照してください。
 
+**直接の OpenCode 開発実行は対象外です。** リポジトリに残す `opencode.json` は旧Agent Core v3のワークフロー設定ではなく、既定の `ritsu-no-direct-execution` をツールなしにし、組み込み `build` / `plan` を無効化する最小の保護設定です。`OPENCODE_CONFIG` 等による外部設定の上書きや同一ユーザーの別プロセスをOSレベルで防ぐものではありません。開発実行は検証済みKAGARIの限定Work Unitに限り、正規のTask単位Human承認を得てください。権限境界の詳細は [Security & Authority](docs/SECURITY.md) を参照してください。
+
 ## Scope boundaries
 
 - LifeOS は**参考資料のみ**。GPL コードはコピー・移植せず、RITSU の実装は独自に作成する。

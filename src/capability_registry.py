@@ -122,6 +122,10 @@ def _schema(value: Any, where: str, depth: int = 0) -> None:
 
 def _same_json(left: Any, right: Any) -> bool:
     if type(left) is not type(right):
+        # JSON numbers do not distinguish integer and floating-point encodings.
+        # Exact built-in types also prevent bool from comparing equal to 0 or 1.
+        if type(left) in (int, float) and type(right) in (int, float):
+            return left == right
         return False
     if isinstance(left, list):
         return len(left) == len(right) and all(

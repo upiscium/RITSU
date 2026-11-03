@@ -483,3 +483,50 @@ def test_registry_declaration_and_validation_never_use_network_or_process(monkey
     assert registry.validate_output(
         "inventory.inspect", "1.0.0", {"count": 1}
     ).to_json()
+
+
+def test_number_enum_uses_json_numeric_equality_and_rejects_boolean():
+    data = definition().contract()
+    data["input_schema"] = {
+        "type": "object",
+        "properties": {"n": {"type": "number", "enum": [1]}},
+        "required": ["n"],
+        "additionalProperties": False,
+    }
+    registry = CapabilityRegistry()
+    registry.register(CapabilityDefinition.from_mapping(data))
+    assert registry.validate_call("inventory.inspect", "1.0.0", {"n": 1}).ok
+    assert registry.validate_call("inventory.inspect", "1.0.0", {"n": 1.0}).ok
+    assert not registry.validate_call("inventory.inspect", "1.0.0", {"n": True}).ok
+
+
+def test_number_enum_rejects_duplicate_integer_and_float_representation():
+    data = definition().contract()
+    data["input_schema"] = {
+        "type": "object",
+        "properties": {"n": {"type": "number", "enum": [1, 1.0]}},
+        "required": ["n"],
+        "additionalProperties": False,
+    }
+    with pytest.raises(RegistryError) as exc:
+        CapabilityDefinition.from_mapping(data)
+    assert exc.value.code == "INVALID_SCHEMA"
+
+
+def test_recursive_array_enum_uses_json_numeric_equality():
+    data = definition().contract()
+    data["input_schema"] = {
+        "type": "object",
+        "properties": {
+            "values": {
+                "type": "array",
+                "items": {"type": "number"},
+                "enum": [[1]],
+            }
+        },
+        "required": ["values"],
+        "additionalProperties": False,
+    }
+    registry = CapabilityRegistry()
+    registry.register(CapabilityDefinition.from_mapping(data))
+    assert registry.validate_call("inventory.inspect", "1.0.0", {"values": [1.0]}).ok
