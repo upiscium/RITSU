@@ -141,7 +141,12 @@ def _same_json(left: Any, right: Any) -> bool:
 def _matches_type(kind: str, value: Any) -> bool:
     return {
         "string": lambda: isinstance(value, str),
-        "integer": lambda: isinstance(value, int) and not isinstance(value, bool),
+        "integer": lambda: (
+            (isinstance(value, int) and not isinstance(value, bool))
+            or (
+                isinstance(value, float) and math.isfinite(value) and value.is_integer()
+            )
+        ),
         "number": lambda: (
             isinstance(value, (int, float)) and not isinstance(value, bool)
         ),
@@ -149,6 +154,18 @@ def _matches_type(kind: str, value: Any) -> bool:
         "object": lambda: isinstance(value, dict),
         "array": lambda: isinstance(value, list),
     }[kind]()
+
+
+def _checked_scopes(label: str, scopes: Any) -> tuple[str, ...]:
+    if (
+        not isinstance(scopes, (tuple, list))
+        or not scopes
+        or not all(isinstance(item, str) and item.strip() for item in scopes)
+    ):
+        raise RegistryError(
+            "INVALID_METADATA", f"{label} scopes must be a nonempty string sequence"
+        )
+    return tuple(scopes)
 
 
 def _freeze(value: Any) -> Any:
@@ -235,19 +252,10 @@ class CapabilityDefinition:
             ("resource", self.resource_scope),
             ("permission", self.permission_scopes),
         ):
-            if (
-                not isinstance(scopes, (tuple, list))
-                or not scopes
-                or not all(isinstance(x, str) and x.strip() for x in scopes)
-            ):
-                raise RegistryError(
-                    "INVALID_METADATA",
-                    f"{label} scopes must be a nonempty string sequence",
-                )
             object.__setattr__(
                 self,
                 "resource_scope" if label == "resource" else "permission_scopes",
-                tuple(scopes),
+                _checked_scopes(label, scopes),
             )
         for name in ("input_schema", "output_schema"):
             schema = getattr(self, name)
@@ -287,8 +295,10 @@ class CapabilityDefinition:
             "description": self.description,
             "operation": self.operation,
             "effect": self.effect,
-            "resource_scope": list(self.resource_scope),
-            "permission_scopes": list(self.permission_scopes),
+            "resource_scope": list(_checked_scopes("resource", self.resource_scope)),
+            "permission_scopes": list(
+                _checked_scopes("permission", self.permission_scopes)
+            ),
             "input_schema": _thaw(self.input_schema),
             "output_schema": _thaw(self.output_schema),
         }

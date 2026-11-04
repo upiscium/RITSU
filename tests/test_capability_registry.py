@@ -530,3 +530,88 @@ def test_recursive_array_enum_uses_json_numeric_equality():
     registry = CapabilityRegistry()
     registry.register(CapabilityDefinition.from_mapping(data))
     assert registry.validate_call("inventory.inspect", "1.0.0", {"values": [1.0]}).ok
+
+
+def test_integer_accepts_integral_float_under_json_schema_semantics():
+    data = definition().contract()
+    data["input_schema"] = {
+        "type": "object",
+        "properties": {"n": {"type": "integer", "enum": [1]}},
+        "required": ["n"],
+        "additionalProperties": False,
+    }
+    registry = CapabilityRegistry()
+    registry.register(CapabilityDefinition.from_mapping(data))
+    assert registry.validate_call("inventory.inspect", "1.0.0", {"n": 1}).ok
+    assert registry.validate_call("inventory.inspect", "1.0.0", {"n": 1.0}).ok
+    for bad in (True, 1.25, float("inf"), float("nan")):
+        assert not registry.validate_call("inventory.inspect", "1.0.0", {"n": bad}).ok
+
+
+def test_integer_enum_integral_float_uniqueness_and_compatibility():
+    data = definition().contract()
+    data["input_schema"] = {
+        "type": "object",
+        "properties": {"n": {"type": "integer", "enum": [1.0]}},
+        "required": ["n"],
+        "additionalProperties": False,
+    }
+    registry = CapabilityRegistry()
+    registry.register(CapabilityDefinition.from_mapping(data))
+    assert registry.validate_call("inventory.inspect", "1.0.0", {"n": 1}).ok
+    assert registry.validate_call("inventory.inspect", "1.0.0", {"n": 1.0}).ok
+
+    data["input_schema"]["properties"]["n"]["enum"] = [1, 1.0]
+    with pytest.raises(RegistryError) as error:
+        CapabilityDefinition.from_mapping(data)
+    assert error.value.code == "INVALID_SCHEMA"
+
+
+def test_integer_output_validation_respects_integral_numeric_values():
+    registry = CapabilityRegistry()
+    registry.register(definition())
+    valid = registry.validate_output("inventory.inspect", "1.0.0", {"count": 2.0})
+    assert valid.ok
+    assert '"count": 2.0' in valid.to_json()
+    invalid = registry.validate_output("inventory.inspect", "1.0.0", {"count": 2.5})
+    assert not invalid.ok
+    assert invalid.error_code == "INVALID_INPUT"
+
+
+def test_integer_type_rejects_invalid_values_without_enum_filter():
+    data = definition().contract()
+    data["input_schema"] = {
+        "type": "object",
+        "properties": {"n": {"type": "integer"}},
+        "required": ["n"],
+        "additionalProperties": False,
+    }
+    registry = CapabilityRegistry()
+    registry.register(CapabilityDefinition.from_mapping(data))
+    for valid in (-2, -0.0, 1.0, 2):
+        assert registry.validate_call("inventory.inspect", "1.0.0", {"n": valid}).ok
+    for invalid in (False, True, 1.25, float("nan"), float("inf"), -float("inf"), "1"):
+        assert not registry.validate_call(
+            "inventory.inspect", "1.0.0", {"n": invalid}
+        ).ok
+
+
+@pytest.mark.parametrize("scope_field", ["resource_scope", "permission_scopes"])
+@pytest.mark.parametrize("tampered", [None, "local", 42, {"local": "yes"}])
+def test_register_rejects_tampered_scope_containers(scope_field, tampered):
+    definition_instance = definition()
+    object.__setattr__(definition_instance, scope_field, tampered)
+    registry = CapabilityRegistry()
+    with pytest.raises(RegistryError) as failure:
+        registry.register(definition_instance)
+    assert failure.value.code == "INVALID_METADATA"
+    assert registry.list() == ()
+
+
+@pytest.mark.parametrize("scope_field", ["resource_scope", "permission_scopes"])
+def test_contract_rejects_tampered_scope_containers(scope_field):
+    definition_instance = definition()
+    object.__setattr__(definition_instance, scope_field, "scope")
+    with pytest.raises(RegistryError) as failure:
+        definition_instance.contract()
+    assert failure.value.code == "INVALID_METADATA"
