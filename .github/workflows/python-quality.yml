@@ -1,0 +1,66 @@
+name: Python quality
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-quality-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  python-quality:
+    name: python-quality (PR HEAD)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout exact PR HEAD
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Verify commit identity and lockfiles
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$PR_HEAD_SHA"
+          test -f flake.lock
+          test -f uv.lock
+          echo "Testing RITSU PR HEAD: $PR_HEAD_SHA"
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        with:
+          # Single-user mode avoids a daemon retaining the installer token.
+          install_options: --no-daemon
+          enable_kvm: false
+          set_as_trusted_user: false
+
+      # install-nix-action writes the default GITHUB_TOKEN to nix.conf
+      # even when github_access_token is empty. Remove it before PR code runs.
+      - name: Strip Nix access tokens before untrusted code
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo test -f /etc/nix/nix.conf
+          sudo sed -i '/^[[:space:]]*access-tokens[[:space:]]*=/d' /etc/nix/nix.conf
+          # grep: 0=token remains, 1=no match, >=2=inspection failure.
+          if sudo grep -Eq '^[[:space:]]*access-tokens[[:space:]]*=' /etc/nix/nix.conf; then
+            echo "Nix access-token configuration remains" >&2
+            exit 1
+          else
+            status=$?
+            if [ "$status" -ne 1 ]; then
+              echo "Cannot verify Nix token removal (grep exit $status)" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Check Python project
+        run: nix develop --no-update-lock-file --command just project::check
