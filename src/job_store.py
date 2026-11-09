@@ -24,6 +24,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Self
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -35,6 +36,8 @@ _MAX_ATTEMPTS = 10
 _MAX_LEASE_US = 60 * 60 * 1_000_000
 _MAX_RETRY_DELAY_US = 24 * 60 * 60 * 1_000_000
 _DEFAULT_MISFIRE_US = 60 * 60 * 1_000_000
+_MAX_SCHEDULE_BATCH = 32
+_MAX_TRIGGER_PAGE = 64
 
 Status = Literal[
     "pending",
@@ -381,6 +384,135 @@ class OccurrenceSpec:
                 raise StoreError("INVALID_DEADLINE")
 
 
+ScheduleDisposition = Literal["ready", "missed", "skip_precreation"]
+
+
+@dataclass(frozen=True, slots=True)
+class ScanDecision:
+    """One trusted offline planner decision, NOT permission to execute.
+
+    slot_key is the local ISO civil date for daily triggers and "once:<us>"
+    for one-shot triggers. scheduled_at_us is an actual UTC time (for a
+    nonexistent local wall time, a deterministic bookkeeping anchor instead).
+    """
+
+    slot_key: str
+    scheduled_at_us: int
+    disposition: ScheduleDisposition
+    reason_code: str | None = None
+
+    def __post_init__(self) -> None:
+        _ident(self.slot_key)
+        _us(self.scheduled_at_us)
+        if type(self.disposition) is not str or self.disposition not in {
+            "ready",
+            "missed",
+            "skip_precreation",
+        }:
+            raise StoreError("INVALID_SCHEDULE_DECISION")
+        if self.reason_code is not None and type(self.reason_code) is not str:
+            raise StoreError("INVALID_SCHEDULE_REASON")
+        expected = {
+            "ready": None,
+            "skip_precreation": "SKIP_PRECREATION",
+        }
+        if self.disposition in expected:
+            if self.reason_code != expected[self.disposition]:
+                raise StoreError("INVALID_SCHEDULE_REASON")
+        elif self.reason_code not in {"MISFIRE_TOO_OLD", "NONEXISTENT_LOCAL_TIME"}:
+            raise StoreError("INVALID_SCHEDULE_REASON")
+
+
+def _utc_from_microseconds(value: int) -> datetime:
+    """No float roundoff; reject times outside Python's civil date domain."""
+    _us(value)
+    try:
+        return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=value)
+    except OverflowError as exc:
+        raise StoreError("UNSUPPORTED_SCHEDULE_TIME") from exc
+
+
+def _daily_civil_date(value: object) -> date:
+    if type(value) is not str or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise StoreError("INVALID_SCHEDULE_SLOT")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise StoreError("INVALID_SCHEDULE_SLOT") from exc
+    if parsed.isoformat() != value:
+        raise StoreError("INVALID_SCHEDULE_SLOT")
+    return parsed
+
+
+def _next_civil_date(value: date) -> date:
+    try:
+        return value + timedelta(days=1)
+    except OverflowError as exc:
+        raise StoreError("UNSUPPORTED_SCHEDULE_TIME") from exc
+
+
+def _expected_daily_stamp(
+    day: date,
+    timezone_name: str,
+    local_hhmm: str,
+) -> tuple[int, bool]:
+    """Validate a proposed daily UTC instant; never dispatch an effect.
+
+    Both folds must survive UTC roundtrip. For a nonexistent local wall time,
+    return the first valid minute on the *same civil date*, within 180 minutes,
+    purely as a missed-slot bookkeeping anchor. Unsupported large timezone
+    jumps fail closed and leave the cursor unchanged.
+    """
+    zone = ZoneInfo(timezone_name)
+    wall = datetime(
+        day.year,
+        day.month,
+        day.day,
+        int(local_hhmm[:2]),
+        int(local_hhmm[3:]),
+    )
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+
+    def valid_utc(candidate_wall: datetime) -> list[datetime]:
+        valid: list[datetime] = []
+        for fold in (0, 1):
+            try:
+                instant = candidate_wall.replace(tzinfo=zone, fold=fold).astimezone(UTC)
+                back = instant.astimezone(zone)
+            except (OverflowError, ValueError) as exc:
+                raise StoreError("UNSUPPORTED_SCHEDULE_TIME") from exc
+            if back.replace(tzinfo=None) == candidate_wall and back.fold == fold:
+                valid.append(instant)
+        return valid
+
+    candidates = valid_utc(wall)
+    if candidates:
+        selected = candidates[0]  # initial policy: fold=0, first occurrence
+        gap = False
+    else:
+        gap = True
+        selected = None
+        for minute in range(1, 181):
+            try:
+                later = wall + timedelta(minutes=minute)
+            except OverflowError as exc:
+                raise StoreError("UNSUPPORTED_SCHEDULE_TIME") from exc
+            if later.date() != day:
+                break
+            alternatives = valid_utc(later)
+            if alternatives:
+                selected = alternatives[0]
+                break
+        if selected is None:
+            raise StoreError("UNSUPPORTED_DAILY_GAP")
+
+    assert selected is not None
+    delta = selected - epoch
+    stamp = (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+    _us(stamp)
+    return stamp, gap
+
+
 def _new_id() -> str:
     return uuid.uuid4().hex
 
@@ -566,6 +698,323 @@ class JobStore:
             fk_errors = db.execute("PRAGMA foreign_key_check").fetchall()
             if fk_errors:
                 raise StoreError("DATABASE_FOREIGN_KEY_FAILURE")
+
+    def list_enabled_triggers(
+        self,
+        *,
+        limit: int = 32,
+        after_trigger_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Bounded keyset discovery of enabled one-shot/daily trigger specs.
+
+        Discovery does NOT reserve a slot. The batch CAS MUST independently
+        revalidate trigger/job enabled, generation, fingerprint and row_version.
+        """
+        if type(limit) is not int or not 1 <= limit <= _MAX_TRIGGER_PAGE:
+            raise StoreError("INVALID_LIMIT")
+        if after_trigger_id is not None:
+            _ident(after_trigger_id)
+        return [
+            dict(row)
+            for row in self._db.execute(
+                "SELECT t.* FROM triggers AS t INNER JOIN jobs AS j ON "
+                "j.job_id=t.job_id WHERE t.enabled=1 AND j.enabled=1 "
+                "AND t.kind IN ('one_shot','daily') AND t.trigger_id>? "
+                "ORDER BY t.trigger_id LIMIT ?",
+                (after_trigger_id or "", limit),
+            ).fetchall()
+        ]
+
+    def apply_schedule_batch(
+        self,
+        trigger_id: str,
+        *,
+        expected_generation: int,
+        expected_version: int,
+        expected_fingerprint: str,
+        expected_cursor_key: str | None,
+        decisions: tuple[ScanDecision, ...],
+        next_cursor_key: str | None,
+        now_us: int,
+    ) -> dict[str, Any]:
+        """Persist 1..32 contiguous scan decisions and cursor in ONE transaction.
+
+        Accepted input comes from a trusted, synchronous D2B planner using
+        the trigger returned by list_enabled_triggers(). No execution, Policy
+        grant, database migration or clock polling occurs in this method.
+        A sqlite failure / conflict rolls back *all* decisions and cursor.
+
+        A skip_precreation decision advances a validated civil slot without
+        inventing an occurrence. Existing terminal outcomes remain untouched.
+        """
+        _ident(trigger_id)
+        if type(expected_generation) is not int or not 1 <= expected_generation < 2**63:
+            raise StoreError("INVALID_GENERATION")
+        if type(expected_version) is not int or not 0 <= expected_version < 2**63:
+            raise StoreError("STALE_TRIGGER")
+        _sha(expected_fingerprint)
+        if expected_cursor_key is not None:
+            _ident(expected_cursor_key)
+        if next_cursor_key is not None:
+            _ident(next_cursor_key)
+        _us(now_us)
+        if type(decisions) is not tuple or len(decisions) > _MAX_SCHEDULE_BATCH:
+            raise StoreError("INVALID_SCHEDULE_BATCH")
+        if any(type(slot) is not ScanDecision for slot in decisions):
+            raise StoreError("INVALID_SCHEDULE_BATCH")
+        if decisions:
+            if next_cursor_key != decisions[-1].slot_key:
+                raise StoreError("INVALID_CURSOR_ADVANCE")
+            if len({slot.slot_key for slot in decisions}) != len(decisions):
+                raise StoreError("DUPLICATE_SCHEDULE_SLOT")
+        elif next_cursor_key != expected_cursor_key:
+            raise StoreError("INVALID_CURSOR_ADVANCE")
+
+        with self._tx() as db:
+            trigger = db.execute(
+                "SELECT * FROM triggers WHERE trigger_id=?",
+                (trigger_id,),
+            ).fetchone()
+            if trigger is None or not trigger["enabled"]:
+                raise StoreError("TRIGGER_UNAVAILABLE")
+            if trigger["kind"] not in ("one_shot", "daily"):
+                raise StoreError("TRIGGER_NOT_SCHEDULABLE")
+            job = db.execute(
+                "SELECT * FROM jobs WHERE job_id=?",
+                (trigger["job_id"],),
+            ).fetchone()
+            if job is None or not job["enabled"]:
+                raise StoreError("JOB_UNAVAILABLE")
+            if trigger["generation"] != expected_generation:
+                raise StoreError("GENERATION_MISMATCH")
+            if trigger["row_version"] != expected_version:
+                raise StoreError("STALE_TRIGGER")
+            if trigger["cursor_key"] != expected_cursor_key:
+                raise StoreError("STALE_CURSOR")
+            if trigger["fingerprint"] != expected_fingerprint:
+                raise StoreError("TRIGGER_DRIFT")
+
+            # Guard the immutable action and schedule against out-of-band
+            # modification with a stale stored fingerprint. Trusted same-UID
+            # local SQLite is NOT an authenticated database against its owner.
+            try:
+                current_job = JobSpec(
+                    job_key=job["job_key"],
+                    capability_id=job["capability_id"],
+                    capability_version=job["capability_version"],
+                    operation=job["operation"],
+                    effect=job["effect"],
+                    scope_label=job["scope_label"],
+                    resource_id=job["resource_id"],
+                    arguments_json=job["arguments_json"],
+                    actor_ref=job["actor_ref"],
+                    max_attempts=job["max_attempts"],
+                )
+                current_trigger = TriggerSpec(
+                    trigger_key=trigger["trigger_key"],
+                    job_id=trigger["job_id"],
+                    kind=trigger["kind"],
+                    generation=trigger["generation"],
+                    run_at_us=trigger["run_at_us"],
+                    timezone_name=trigger["timezone_name"],
+                    local_hhmm=trigger["local_hhmm"],
+                    misfire_grace_us=trigger["misfire_grace_us"],
+                )
+            except (StoreError, TypeError, ValueError) as exc:
+                raise StoreError("PERSISTED_SCHEDULE_DRIFT") from exc
+            if current_job.fingerprint != job["fingerprint"]:
+                raise StoreError("PERSISTED_JOB_DRIFT")
+            if current_trigger.fingerprint != trigger["fingerprint"]:
+                raise StoreError("PERSISTED_TRIGGER_DRIFT")
+            if now_us < trigger["created_at_us"]:
+                raise StoreError("TIME_ORDER_VIOLATION")
+            if not decisions:
+                return {"trigger": dict(trigger), "occurrences": [], "skipped": 0}
+
+            # Require contiguous civil dates or the exact unique one-shot
+            # identity. A long outage may advance by 32, never skip a date.
+            if trigger["kind"] == "one_shot":
+                key = f"once:{trigger['run_at_us']}"
+                if expected_cursor_key is not None or len(decisions) != 1:
+                    raise StoreError("INVALID_SCHEDULE_SLOT")
+                if (
+                    decisions[0].slot_key != key
+                    or decisions[0].scheduled_at_us != trigger["run_at_us"]
+                ):
+                    raise StoreError("INVALID_SCHEDULE_SLOT")
+            else:
+                zone = ZoneInfo(trigger["timezone_name"])
+                if expected_cursor_key is None:
+                    first_date = (
+                        _utc_from_microseconds(trigger["created_at_us"])
+                        .astimezone(zone)
+                        .date()
+                    )
+                else:
+                    first_date = _next_civil_date(
+                        _daily_civil_date(expected_cursor_key)
+                    )
+                for decision in decisions:
+                    day = _daily_civil_date(decision.slot_key)
+                    if day != first_date:
+                        raise StoreError("NONCONTIGUOUS_SCHEDULE")
+                    # Recompute the exact civil stamp from the stored Trigger,
+                    # so a mistaken planner cannot persist the wrong clock
+                    # time, invent a gap, or choose the second DST fold.
+                    stamp, is_gap = _expected_daily_stamp(
+                        day,
+                        trigger["timezone_name"],
+                        trigger["local_hhmm"],
+                    )
+                    if decision.scheduled_at_us != stamp:
+                        raise StoreError("SCHEDULE_TIME_MISMATCH")
+                    if (
+                        is_gap
+                        and decision.disposition != "skip_precreation"
+                        and (
+                            decision.disposition != "missed"
+                            or decision.reason_code != "NONEXISTENT_LOCAL_TIME"
+                        )
+                    ):
+                        raise StoreError("INVALID_GAP_DISPOSITION")
+                    if not is_gap and decision.reason_code == "NONEXISTENT_LOCAL_TIME":
+                        raise StoreError("INVALID_GAP_DISPOSITION")
+                    first_date = (
+                        _next_civil_date(day) if decision is not decisions[-1] else day
+                    )
+
+            persisted: list[dict[str, Any]] = []
+            skipped = 0
+            for decision in decisions:
+                before_creation = decision.scheduled_at_us < trigger["created_at_us"]
+                if decision.disposition == "skip_precreation":
+                    if not before_creation:
+                        raise StoreError("INVALID_PRECREATION_SKIP")
+                    # An existing slot cannot be discarded as precreation:
+                    # cursor advancement would otherwise hide that occurrence.
+                    existing = db.execute(
+                        "SELECT 1 FROM occurrences WHERE "
+                        "trigger_id=? AND generation=? AND slot_key=?",
+                        (trigger_id, expected_generation, decision.slot_key),
+                    ).fetchone()
+                    if existing is not None:
+                        raise StoreError("PRECREATION_SLOT_CONFLICT")
+                    skipped += 1
+                    continue
+                if before_creation:
+                    raise StoreError("PRECREATION_SLOT")
+                if decision.scheduled_at_us > now_us:
+                    raise StoreError("FUTURE_SCHEDULE_SLOT")
+                late_us = now_us - decision.scheduled_at_us
+                if decision.disposition == "ready":
+                    if late_us > trigger["misfire_grace_us"]:
+                        raise StoreError("MISFIRE_MUST_BE_RECORDED")
+                    chosen_state = "ready"
+                else:
+                    if (
+                        decision.reason_code == "MISFIRE_TOO_OLD"
+                        and late_us <= trigger["misfire_grace_us"]
+                    ):
+                        raise StoreError("MISFIRE_NOT_EXPIRED")
+                    if (
+                        decision.reason_code == "NONEXISTENT_LOCAL_TIME"
+                        and trigger["kind"] != "daily"
+                    ):
+                        raise StoreError("INVALID_SCHEDULE_REASON")
+                    chosen_state = "missed"
+
+                fingerprint = _record_fingerprint(
+                    (
+                        job["fingerprint"],
+                        trigger["fingerprint"],
+                        expected_generation,
+                        decision.slot_key,
+                        decision.scheduled_at_us,
+                        None,
+                    )
+                )
+                previous = db.execute(
+                    "SELECT * FROM occurrences WHERE "
+                    "trigger_id=? AND generation=? AND slot_key=?",
+                    (trigger_id, expected_generation, decision.slot_key),
+                ).fetchone()
+                if previous is None:
+                    oid = _new_id()
+                    db.execute(
+                        "INSERT INTO occurrences("
+                        "occurrence_id,trigger_id,job_id,generation,slot_key,"
+                        "scheduled_at_us,deadline_at_us,action_fingerprint,"
+                        "state,reason_code,next_due_at_us,created_at_us,updated_at_us"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            oid,
+                            trigger_id,
+                            trigger["job_id"],
+                            expected_generation,
+                            decision.slot_key,
+                            decision.scheduled_at_us,
+                            None,
+                            fingerprint,
+                            chosen_state,
+                            decision.reason_code if chosen_state == "missed" else None,
+                            decision.scheduled_at_us
+                            if chosen_state == "ready"
+                            else None,
+                            now_us,
+                            now_us,
+                        ),
+                    )
+                    new_row = db.execute(
+                        "SELECT * FROM occurrences WHERE occurrence_id=?",
+                        (oid,),
+                    ).fetchone()
+                    assert new_row is not None
+                    persisted.append(dict(new_row))
+                else:
+                    if (
+                        previous["job_id"] != job["job_id"]
+                        or previous["action_fingerprint"] != fingerprint
+                        or previous["scheduled_at_us"] != decision.scheduled_at_us
+                        or previous["deadline_at_us"] is not None
+                    ):
+                        raise StoreError("IDEMPOTENCY_CONFLICT")
+                    if (
+                        (previous["state"] == "missed") != (chosen_state == "missed")
+                        or (
+                            previous["state"] == "missed"
+                            and previous["reason_code"] != decision.reason_code
+                        )
+                        or previous["state"] == "pending"
+                    ):
+                        raise StoreError("EXISTING_SCHEDULE_STATE_CONFLICT")
+                    # Never revive succeeded/failed/blocked/cancelled/unknown,
+                    # nor mutate an already running/retry_wait occurrence.
+                    persisted.append(dict(previous))
+
+            cursor_update = db.execute(
+                "UPDATE triggers SET cursor_key=?,row_version=row_version+1 "
+                "WHERE trigger_id=? AND generation=? AND row_version=? "
+                "AND cursor_key IS ? AND enabled=1",
+                (
+                    next_cursor_key,
+                    trigger_id,
+                    expected_generation,
+                    expected_version,
+                    expected_cursor_key,
+                ),
+            )
+            if cursor_update.rowcount != 1:
+                raise StoreError("STALE_TRIGGER")
+            updated = db.execute(
+                "SELECT * FROM triggers WHERE trigger_id=?",
+                (trigger_id,),
+            ).fetchone()
+            assert updated is not None
+            return {
+                "trigger": dict(updated),
+                "occurrences": persisted,
+                "skipped": skipped,
+            }
 
     def create_job(self, spec: JobSpec, *, now_us: int) -> dict[str, Any]:
         if type(spec) is not JobSpec:

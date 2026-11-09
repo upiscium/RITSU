@@ -5,8 +5,10 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Iterator
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -14,6 +16,7 @@ from src.job_store import (
     JobSpec,
     JobStore,
     OccurrenceSpec,
+    ScanDecision,
     StoreError,
     TriggerKind,
     TriggerSpec,
@@ -1109,3 +1112,939 @@ def test_existing_private_db_and_safe_sidecars_are_not_a_reason_to_reject(
     with JobStore(path) as reopened:
         assert reopened._db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
     assert path.stat().st_mode & 0o077 == 0
+
+
+# #4 D2A: bounded local Trigger discovery / atomic occurrence+cursor batches.
+# Every test operates on a disposable synthetic local SQLite fixture.
+
+
+def _d2a_to_us(dt: datetime) -> int:
+    interval = dt.astimezone(UTC) - datetime(1970, 1, 1, tzinfo=UTC)
+    return (
+        interval.days * 86400 + interval.seconds
+    ) * 1_000_000 + interval.microseconds
+
+
+def _d2a_daily_start() -> int:
+    return _d2a_to_us(datetime(2026, 11, 8, 9, 0, tzinfo=ZoneInfo("Asia/Tokyo")))
+
+
+def _d2a_daily_at(day: date, *, hour: int = 9, minute: int = 0) -> int:
+    return _d2a_to_us(
+        datetime(
+            day.year, day.month, day.day, hour, minute, tzinfo=ZoneInfo("Asia/Tokyo")
+        )
+    )
+
+
+def _d2a_fixture_daily(
+    db: JobStore,
+    *,
+    created_at: int | None = None,
+    grace_us: int = 3_600_000_000,
+    local_time: str = "09:00",
+) -> dict[str, Any]:
+    created = _d2a_daily_start() if created_at is None else created_at
+    job = db.create_job(mock_job(job_key="job:d2a:daily"), now_us=created)
+    return db.create_trigger(
+        TriggerSpec(
+            "trigger:d2a:daily",
+            str(job["job_id"]),
+            "daily",
+            timezone_name="Asia/Tokyo",
+            local_hhmm=local_time,
+            misfire_grace_us=grace_us,
+        ),
+        now_us=created,
+    )
+
+
+def _d2a_fixture_one_shot(
+    db: JobStore,
+    *,
+    created_at: int = NOW,
+    run_at: int | None = None,
+    grace_us: int = 3_600_000_000,
+) -> dict[str, Any]:
+    effective_run = NOW + 600_000_000 if run_at is None else run_at
+    job = db.create_job(mock_job(job_key="job:d2a:once"), now_us=created_at)
+    return db.create_trigger(
+        TriggerSpec(
+            "trigger:d2a:once",
+            str(job["job_id"]),
+            "one_shot",
+            run_at_us=effective_run,
+            misfire_grace_us=grace_us,
+        ),
+        now_us=created_at,
+    )
+
+
+def _d2a_apply(
+    db: JobStore,
+    trigger: dict[str, Any],
+    decisions: tuple[ScanDecision, ...],
+    *,
+    now_us: int,
+    next_cursor: str | None = None,
+) -> dict[str, Any]:
+    return db.apply_schedule_batch(
+        str(trigger["trigger_id"]),
+        expected_generation=int(trigger["generation"]),
+        expected_version=int(trigger["row_version"]),
+        expected_fingerprint=str(trigger["fingerprint"]),
+        expected_cursor_key=cast(str | None, trigger["cursor_key"]),
+        decisions=decisions,
+        next_cursor_key=next_cursor,
+        now_us=now_us,
+    )
+
+
+def _d2a_one_key(trigger: dict[str, Any]) -> str:
+    return f"once:{trigger['run_at_us']}"
+
+
+def test_d2a_list_enabled_triggers_excludes_manual_and_paginates(db: JobStore) -> None:
+    created = _d2a_daily_start()
+    job = db.create_job(mock_job(job_key="job:d2a:listing"), now_us=created)
+    specs = [
+        TriggerSpec(
+            f"list:daily:{n}",
+            str(job["job_id"]),
+            "daily",
+            timezone_name="Asia/Tokyo",
+            local_hhmm="09:00",
+        )
+        for n in range(4)
+    ]
+    specs.append(TriggerSpec("list:manual", str(job["job_id"]), "manual"))
+    for spec in specs:
+        db.create_trigger(spec, now_us=created)
+    all_triggers = db.list_enabled_triggers(limit=64)
+    assert len(all_triggers) == 4
+    ids = [x["trigger_id"] for x in all_triggers]
+    assert ids == sorted(ids)
+    assert {x["kind"] for x in all_triggers} == {"daily"}
+    first = db.list_enabled_triggers(limit=2)
+    second = db.list_enabled_triggers(
+        limit=2, after_trigger_id=str(first[-1]["trigger_id"])
+    )
+    assert [x["trigger_id"] for x in first + second] == ids
+    assert db.list_enabled_triggers(limit=1, after_trigger_id=str(ids[-1])) == []
+    for limit in (0, 65, True, "1"):
+        assert_code(
+            "INVALID_LIMIT", lambda limit=limit: db.list_enabled_triggers(limit=limit)
+        )
+    assert_code(
+        "INVALID_IDENTITY", lambda: db.list_enabled_triggers(after_trigger_id="")
+    )
+
+
+def test_d2a_one_shot_same_transaction_occurrence_and_cursor(db: JobStore) -> None:
+    trigger = _d2a_fixture_one_shot(db)
+    before = db.get_trigger(str(trigger["trigger_id"]))
+    assert before is not None and before["cursor_key"] is None
+    assert len(db.list_enabled_triggers()) == 1
+    due = int(trigger["run_at_us"])
+    decision = ScanDecision(_d2a_one_key(trigger), due, "ready")
+    assert_code(
+        "FUTURE_SCHEDULE_SLOT",
+        lambda: _d2a_apply(
+            db, trigger, (decision,), now_us=due - 1, next_cursor=decision.slot_key
+        ),
+    )
+    assert db.get_trigger(str(trigger["trigger_id"])) == before
+    result = _d2a_apply(
+        db,
+        trigger,
+        (decision,),
+        now_us=due,
+        next_cursor=decision.slot_key,
+    )
+    assert result["trigger"]["cursor_key"] == decision.slot_key
+    assert result["trigger"]["row_version"] == trigger["row_version"] + 1
+    occurrence = result["occurrences"][0]
+    assert occurrence["state"] == "ready"
+    assert occurrence["slot_key"] == decision.slot_key
+    assert occurrence["scheduled_at_us"] == due
+    assert db.get_attempts(str(occurrence["occurrence_id"])) == []
+    assert db.get_receipts(str(occurrence["occurrence_id"])) == []
+    assert_code(
+        "STALE_TRIGGER",
+        lambda: _d2a_apply(
+            db, trigger, (decision,), now_us=due, next_cursor=decision.slot_key
+        ),
+    )
+    current = db.get_trigger(str(trigger["trigger_id"]))
+    assert current is not None
+    again = _d2a_apply(db, current, (), now_us=due + 1, next_cursor=decision.slot_key)
+    assert again["occurrences"] == []
+    assert again["trigger"] == current
+    assert db.get_trigger(str(trigger["trigger_id"])) == current
+
+
+def test_d2a_one_shot_misfire_creates_terminal_missed(db: JobStore) -> None:
+    t = _d2a_fixture_one_shot(db, grace_us=900_000_000)
+    when = int(t["run_at_us"])
+    key = _d2a_one_key(t)
+    assert_code(
+        "MISFIRE_MUST_BE_RECORDED",
+        lambda: _d2a_apply(
+            db,
+            t,
+            (ScanDecision(key, when, "ready"),),
+            now_us=when + 900_000_001,
+            next_cursor=key,
+        ),
+    )
+    assert_code(
+        "MISFIRE_NOT_EXPIRED",
+        lambda: _d2a_apply(
+            db,
+            t,
+            (ScanDecision(key, when, "missed", "MISFIRE_TOO_OLD"),),
+            now_us=when + 900_000_000,
+            next_cursor=key,
+        ),
+    )
+    result = _d2a_apply(
+        db,
+        t,
+        (ScanDecision(key, when, "missed", "MISFIRE_TOO_OLD"),),
+        now_us=when + 900_000_001,
+        next_cursor=key,
+    )
+    assert result["occurrences"][0]["state"] == "missed"
+    assert result["occurrences"][0]["next_due_at_us"] is None
+    assert result["occurrences"][0]["reason_code"] == "MISFIRE_TOO_OLD"
+    assert result["trigger"]["cursor_key"] == key
+
+
+def test_d2a_one_shot_precreation_skip_does_not_invent_occurrence(db: JobStore) -> None:
+    trigger = _d2a_fixture_one_shot(
+        db,
+        created_at=NOW + 5_000_000,
+        run_at=NOW + 2_000_000,
+    )
+    key = _d2a_one_key(trigger)
+    result = _d2a_apply(
+        db,
+        trigger,
+        (ScanDecision(key, NOW + 2_000_000, "skip_precreation", "SKIP_PRECREATION"),),
+        now_us=NOW + 5_000_000,
+        next_cursor=key,
+    )
+    assert result["skipped"] == 1
+    assert result["occurrences"] == []
+    assert result["trigger"]["cursor_key"] == key
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+
+
+def test_d2a_daily_two_contiguous_dates_and_one_misfire(db: JobStore) -> None:
+    t = _d2a_fixture_daily(db)
+    day1 = date(2026, 11, 8)
+    day2 = day1 + timedelta(days=1)
+    at1, at2 = _d2a_daily_at(day1), _d2a_daily_at(day2)
+    now = at2 + 15 * 60 * 1_000_000
+    decisions = (
+        ScanDecision(day1.isoformat(), at1, "missed", "MISFIRE_TOO_OLD"),
+        ScanDecision(day2.isoformat(), at2, "ready"),
+    )
+    out = _d2a_apply(db, t, decisions, now_us=now, next_cursor=day2.isoformat())
+    assert out["trigger"]["cursor_key"] == day2.isoformat()
+    assert [r["state"] for r in out["occurrences"]] == ["missed", "ready"]
+    assert out["skipped"] == 0
+    assert out["occurrences"][0]["reason_code"] == "MISFIRE_TOO_OLD"
+    assert out["occurrences"][1]["reason_code"] is None
+    assert len({r["occurrence_id"] for r in out["occurrences"]}) == 2
+    assert db.get_attempts(str(out["occurrences"][1]["occurrence_id"])) == []
+
+
+def test_d2a_daily_precreation_then_next_day_ready_without_phantom(
+    db: JobStore,
+) -> None:
+    midday = _d2a_daily_at(date(2026, 11, 8), hour=12)
+    t = _d2a_fixture_daily(db, created_at=midday)
+    day1 = date(2026, 11, 8)
+    day2 = day1 + timedelta(days=1)
+    out = _d2a_apply(
+        db,
+        t,
+        (
+            ScanDecision(
+                day1.isoformat(),
+                _d2a_daily_at(day1),
+                "skip_precreation",
+                "SKIP_PRECREATION",
+            ),
+            ScanDecision(day2.isoformat(), _d2a_daily_at(day2), "ready"),
+        ),
+        now_us=_d2a_daily_at(day2) + 1,
+        next_cursor=day2.isoformat(),
+    )
+    assert out["skipped"] == 1
+    assert len(out["occurrences"]) == 1
+    assert out["occurrences"][0]["slot_key"] == day2.isoformat()
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 1
+    assert out["trigger"]["cursor_key"] == day2.isoformat()
+
+
+def test_d2a_daily_gap_missed_is_never_ready(db: JobStore) -> None:
+    # Real America/New_York 2026 spring DST gap at 02:30; the first valid
+    # local bookkeeping anchor after the gap is 03:00 EDT (07:00 UTC).
+    ny = ZoneInfo("America/New_York")
+    day1, day2 = date(2026, 3, 7), date(2026, 3, 8)
+    created = _d2a_to_us(datetime(2026, 3, 7, 2, 30, tzinfo=ny))
+    job = db.create_job(mock_job(job_key="job:ny:gap"), now_us=created)
+    t = db.create_trigger(
+        TriggerSpec(
+            "trigger:ny:gap",
+            str(job["job_id"]),
+            "daily",
+            timezone_name="America/New_York",
+            local_hhmm="02:30",
+        ),
+        now_us=created,
+    )
+    anchor = _d2a_to_us(datetime(2026, 3, 8, 3, 0, tzinfo=ny))
+    out = _d2a_apply(
+        db,
+        t,
+        (
+            ScanDecision(day1.isoformat(), created, "missed", "MISFIRE_TOO_OLD"),
+            ScanDecision(day2.isoformat(), anchor, "missed", "NONEXISTENT_LOCAL_TIME"),
+        ),
+        now_us=anchor,
+        next_cursor=day2.isoformat(),
+    )
+    assert [o["state"] for o in out["occurrences"]] == ["missed", "missed"]
+    assert out["occurrences"][1]["reason_code"] == "NONEXISTENT_LOCAL_TIME"
+    assert out["occurrences"][1]["scheduled_at_us"] == anchor
+    assert out["occurrences"][1]["next_due_at_us"] is None
+    assert db.get_attempts(str(out["occurrences"][1]["occurrence_id"])) == []
+
+
+def test_d2a_noop_requires_exact_unchanged_cursor_and_version(db: JobStore) -> None:
+    t = _d2a_fixture_daily(db)
+    result = _d2a_apply(db, t, (), now_us=_d2a_daily_start(), next_cursor=None)
+    assert result["trigger"] == t
+    assert result["occurrences"] == []
+    assert_code(
+        "INVALID_CURSOR_ADVANCE",
+        lambda: _d2a_apply(
+            db, t, (), now_us=_d2a_daily_start(), next_cursor="2026-11-08"
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected"),
+    [
+        ("duplicate", "DUPLICATE_SCHEDULE_SLOT"),
+        ("reordered", "NONCONTIGUOUS_SCHEDULE"),
+        ("skipped_date", "NONCONTIGUOUS_SCHEDULE"),
+        ("bad_cursor", "INVALID_CURSOR_ADVANCE"),
+        ("bad_grammar", "INVALID_SCHEDULE_SLOT"),
+        ("different_local_day", "SCHEDULE_TIME_MISMATCH"),
+    ],
+)
+def test_d2a_rejects_malformed_daily_batch_atomically(
+    db: JobStore,
+    variant: str,
+    expected: str,
+) -> None:
+    t = _d2a_fixture_daily(db)
+    d1, d2, d3 = date(2026, 11, 8), date(2026, 11, 9), date(2026, 11, 10)
+    a = ScanDecision(d1.isoformat(), _d2a_daily_at(d1), "ready")
+    b = ScanDecision(d2.isoformat(), _d2a_daily_at(d2), "ready")
+    dec: tuple[ScanDecision, ...]
+    if variant == "duplicate":
+        dec = (a, a)
+    elif variant == "reordered":
+        dec = (b, a)
+    elif variant == "skipped_date":
+        dec = (a, ScanDecision(d3.isoformat(), _d2a_daily_at(d3), "ready"))
+    elif variant == "bad_grammar":
+        dec = (ScanDecision("2026-11-8", _d2a_daily_at(d1), "ready"),)
+    elif variant == "different_local_day":
+        dec = (ScanDecision(d1.isoformat(), _d2a_daily_at(d2), "ready"),)
+    else:
+        dec = (a, b)
+    next_cursor = "2026-11-22" if variant == "bad_cursor" else dec[-1].slot_key
+    assert_code(
+        expected,
+        lambda: _d2a_apply(
+            db, t, dec, now_us=_d2a_daily_at(d3) + 1, next_cursor=next_cursor
+        ),
+    )
+    assert db.get_trigger(str(t["trigger_id"])) == t
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+
+
+def test_d2a_max32_slots_then_continue_from_persisted_cursor(db: JobStore) -> None:
+    start_day = date(2026, 11, 8)
+    t = _d2a_fixture_daily(db)
+    now = _d2a_daily_at(start_day + timedelta(days=40))
+    first = tuple(
+        ScanDecision(
+            (start_day + timedelta(days=i)).isoformat(),
+            _d2a_daily_at(start_day + timedelta(days=i)),
+            "missed",
+            "MISFIRE_TOO_OLD",
+        )
+        for i in range(32)
+    )
+    assert_code(
+        "INVALID_SCHEDULE_BATCH",
+        lambda: _d2a_apply(
+            db,
+            t,
+            first
+            + (
+                ScanDecision(
+                    (start_day + timedelta(days=32)).isoformat(),
+                    _d2a_daily_at(start_day + timedelta(days=32)),
+                    "missed",
+                    "MISFIRE_TOO_OLD",
+                ),
+            ),
+            now_us=now,
+            next_cursor=(start_day + timedelta(days=32)).isoformat(),
+        ),
+    )
+    result = _d2a_apply(db, t, first, now_us=now, next_cursor=first[-1].slot_key)
+    assert len(result["occurrences"]) == 32
+    assert (
+        result["trigger"]["cursor_key"] == (start_day + timedelta(days=31)).isoformat()
+    )
+    day33 = start_day + timedelta(days=32)
+    additional = _d2a_apply(
+        db,
+        result["trigger"],
+        (
+            ScanDecision(
+                day33.isoformat(), _d2a_daily_at(day33), "missed", "MISFIRE_TOO_OLD"
+            ),
+        ),
+        now_us=now,
+        next_cursor=day33.isoformat(),
+    )
+    assert len(additional["occurrences"]) == 1
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 33
+
+
+def test_d2a_slot_conflict_mid_batch_rolls_back_first_slot(db: JobStore) -> None:
+    t = _d2a_fixture_daily(db)
+    d1, d2 = date(2026, 11, 8), date(2026, 11, 9)
+    at1, at2 = _d2a_daily_at(d1), _d2a_daily_at(d2)
+    # Prior D1 materialization of slot2 with a DIFFERENT immutable timestamp.
+    preexisting = db.materialize_occurrence(
+        OccurrenceSpec(str(t["trigger_id"]), 1, d2.isoformat(), at2 + 1),
+        now_us=at1,
+    )
+    now = at2 + 1
+    assert_code(
+        "IDEMPOTENCY_CONFLICT",
+        lambda: _d2a_apply(
+            db,
+            t,
+            (
+                ScanDecision(d1.isoformat(), at1, "missed", "MISFIRE_TOO_OLD"),
+                ScanDecision(d2.isoformat(), at2, "ready"),
+            ),
+            now_us=now,
+            next_cursor=d2.isoformat(),
+        ),
+    )
+    assert db.get_trigger(str(t["trigger_id"])) == t
+    items = db._db.execute("SELECT * FROM occurrences ORDER BY slot_key").fetchall()
+    assert len(items) == 1 and items[0]["occurrence_id"] == preexisting["occurrence_id"]
+
+
+def test_d2a_sql_error_mid_batch_rolls_back_earlier_insert_and_cursor(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "injected-fault.sqlite"
+    d1, d2 = date(2026, 11, 8), date(2026, 11, 9)
+    with JobStore(path, create=True) as db:
+        t = _d2a_fixture_daily(db)
+        # This trigger is an explicitly synthetic fault injected *after* the
+        # schema has already been opened; it is removed before reopen.
+        db._db.execute(
+            f"CREATE TRIGGER test_inject_failure BEFORE INSERT ON occurrences "
+            f"WHEN NEW.slot_key = '{d2.isoformat()}' "
+            "BEGIN SELECT RAISE(ABORT,'synthetic_sql_failure'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="synthetic_sql_failure"):
+            _d2a_apply(
+                db,
+                t,
+                (
+                    ScanDecision(
+                        d1.isoformat(), _d2a_daily_at(d1), "missed", "MISFIRE_TOO_OLD"
+                    ),
+                    ScanDecision(d2.isoformat(), _d2a_daily_at(d2), "ready"),
+                ),
+                now_us=_d2a_daily_at(d2),
+                next_cursor=d2.isoformat(),
+            )
+        assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+        assert db.get_trigger(str(t["trigger_id"])) == t
+        db._db.execute("DROP TRIGGER test_inject_failure")
+    with JobStore(path) as reopened:
+        assert (
+            reopened._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+        )
+        assert reopened.get_trigger(str(t["trigger_id"])) == t
+
+
+def test_d2a_atomic_batch_survives_restart_as_all_or_none(tmp_path: Path) -> None:
+    path = tmp_path / "after-commit.sqlite"
+    d1, d2 = date(2026, 11, 8), date(2026, 11, 9)
+    with JobStore(path, create=True) as db:
+        t = _d2a_fixture_daily(db)
+        result = _d2a_apply(
+            db,
+            t,
+            (
+                ScanDecision(
+                    d1.isoformat(), _d2a_daily_at(d1), "missed", "MISFIRE_TOO_OLD"
+                ),
+                ScanDecision(d2.isoformat(), _d2a_daily_at(d2), "ready"),
+            ),
+            now_us=_d2a_daily_at(d2),
+            next_cursor=d2.isoformat(),
+        )
+        ids = [x["occurrence_id"] for x in result["occurrences"]]
+    with JobStore(path) as reopened:
+        current = reopened.get_trigger(str(t["trigger_id"]))
+        assert current is not None and current["cursor_key"] == d2.isoformat()
+        assert current["row_version"] == t["row_version"] + 1
+        rows = reopened._db.execute(
+            "SELECT occurrence_id FROM occurrences ORDER BY slot_key"
+        ).fetchall()
+        assert [row[0] for row in rows] == ids
+        assert reopened._db.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] == 0
+        assert (
+            reopened._db.execute("SELECT COUNT(*) FROM attempt_receipts").fetchone()[0]
+            == 0
+        )
+        assert_code(
+            "STALE_TRIGGER",
+            lambda: _d2a_apply(
+                reopened,
+                t,
+                (
+                    ScanDecision(
+                        d1.isoformat(), _d2a_daily_at(d1), "missed", "MISFIRE_TOO_OLD"
+                    ),
+                    ScanDecision(d2.isoformat(), _d2a_daily_at(d2), "ready"),
+                ),
+                now_us=_d2a_daily_at(d2),
+                next_cursor=d2.isoformat(),
+            ),
+        )
+
+
+def test_d2a_two_concurrent_connections_single_cursor_winner(tmp_path: Path) -> None:
+    path = tmp_path / "two-connection.sqlite"
+    with JobStore(path, create=True) as db:
+        t = _d2a_fixture_one_shot(db)
+    key = _d2a_one_key(t)
+    decision = ScanDecision(key, int(t["run_at_us"]), "ready")
+    barrier = threading.Barrier(3, timeout=8)
+    lock = threading.Lock()
+    results: list[str] = []
+    errors: list[str] = []
+
+    def actor() -> None:
+        try:
+            with JobStore(path) as local:
+                barrier.wait(timeout=8)
+                try:
+                    _d2a_apply(
+                        local,
+                        t,
+                        (decision,),
+                        now_us=int(t["run_at_us"]),
+                        next_cursor=key,
+                    )
+                    outcome = "won"
+                except StoreError as exc:
+                    outcome = exc.code
+                with lock:
+                    results.append(outcome)
+        except Exception as exc:  # noqa: BLE001 - capture synthetic worker failure
+            barrier.abort()
+            with lock:
+                errors.append(type(exc).__name__)
+
+    threads = [threading.Thread(target=actor) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    barrier.wait(timeout=8)
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    assert errors == []
+    assert sorted(results) == ["STALE_TRIGGER", "won"]
+    with JobStore(path) as reopened:
+        cursor = reopened.get_trigger(str(t["trigger_id"]))
+        assert cursor is not None and cursor["cursor_key"] == key
+        assert cursor["row_version"] == 1
+        assert (
+            reopened._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 1
+        )
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected"),
+    [
+        ("generation", "GENERATION_MISMATCH"),
+        ("version", "STALE_TRIGGER"),
+        ("fingerprint", "TRIGGER_DRIFT"),
+        ("cursor", "STALE_CURSOR"),
+    ],
+)
+def test_d2a_rejects_stale_or_mismatched_trigger_lease(
+    db: JobStore,
+    variant: str,
+    expected: str,
+) -> None:
+    t = _d2a_fixture_one_shot(db)
+    key = _d2a_one_key(t)
+    kwargs = {
+        "expected_generation": t["generation"],
+        "expected_version": t["row_version"],
+        "expected_fingerprint": t["fingerprint"],
+        "expected_cursor_key": t["cursor_key"],
+    }
+    if variant == "generation":
+        kwargs["expected_generation"] = int(t["generation"]) + 1
+    elif variant == "version":
+        kwargs["expected_version"] = int(t["row_version"]) + 1
+    elif variant == "fingerprint":
+        kwargs["expected_fingerprint"] = "b" * 64
+    else:
+        kwargs["expected_cursor_key"] = "once:111"
+    assert_code(
+        expected,
+        lambda: db.apply_schedule_batch(
+            str(t["trigger_id"]),
+            **kwargs,
+            decisions=(ScanDecision(key, int(t["run_at_us"]), "ready"),),
+            next_cursor_key=key,
+            now_us=int(t["run_at_us"]),
+        ),
+    )
+    assert db.get_trigger(str(t["trigger_id"])) == t
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("target", ["job", "trigger"])
+def test_d2a_disabled_target_between_list_and_commit_aborts(
+    db: JobStore,
+    target: str,
+) -> None:
+    t = _d2a_fixture_one_shot(db)
+    assert len(db.list_enabled_triggers()) == 1
+    if target == "job":
+        db._db.execute("UPDATE jobs SET enabled=0 WHERE job_id=?", (t["job_id"],))
+        expected = "JOB_UNAVAILABLE"
+    else:
+        db._db.execute(
+            "UPDATE triggers SET enabled=0 WHERE trigger_id=?",
+            (t["trigger_id"],),
+        )
+        expected = "TRIGGER_UNAVAILABLE"
+    assert db.list_enabled_triggers() == []
+    key = _d2a_one_key(t)
+    assert_code(
+        expected,
+        lambda: _d2a_apply(
+            db,
+            t,
+            (ScanDecision(key, int(t["run_at_us"]), "ready"),),
+            now_us=int(t["run_at_us"]),
+            next_cursor=key,
+        ),
+    )
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("target", ["job", "trigger"])
+def test_d2a_detects_persisted_fingerprint_drift_before_cursor_write(
+    db: JobStore,
+    target: str,
+) -> None:
+    t = _d2a_fixture_one_shot(db)
+    if target == "job":
+        db._db.execute("UPDATE jobs SET resource_id='B' WHERE job_id=?", (t["job_id"],))
+        expected = "PERSISTED_JOB_DRIFT"
+    else:
+        db._db.execute(
+            "UPDATE triggers SET run_at_us=run_at_us+1 WHERE trigger_id=?",
+            (t["trigger_id"],),
+        )
+        expected = "PERSISTED_TRIGGER_DRIFT"
+    key = _d2a_one_key(t)
+    assert_code(
+        expected,
+        lambda: _d2a_apply(
+            db,
+            t,
+            (ScanDecision(key, int(t["run_at_us"]), "ready"),),
+            now_us=int(t["run_at_us"]),
+            next_cursor=key,
+        ),
+    )
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+
+
+def test_d2a_cannot_auto_schedule_manual_trigger(db: JobStore) -> None:
+    job = db.create_job(mock_job(job_key="job:d2a:manual"), now_us=NOW)
+    t = db.create_trigger(
+        TriggerSpec("trigger:d2a:manual", str(job["job_id"]), "manual"),
+        now_us=NOW,
+    )
+    assert db.list_enabled_triggers() == []
+    assert_code(
+        "TRIGGER_NOT_SCHEDULABLE",
+        lambda: db.apply_schedule_batch(
+            str(t["trigger_id"]),
+            expected_generation=1,
+            expected_version=0,
+            expected_fingerprint=str(t["fingerprint"]),
+            expected_cursor_key=None,
+            decisions=(),
+            next_cursor_key=None,
+            now_us=NOW,
+        ),
+    )
+
+
+def test_d2a_never_revives_terminal_succeeded_even_if_cursor_replayed(
+    db: JobStore,
+) -> None:
+    t = _d2a_fixture_one_shot(db)
+    key = _d2a_one_key(t)
+    at = int(t["run_at_us"])
+    out = _d2a_apply(
+        db, t, (ScanDecision(key, at, "ready"),), now_us=at, next_cursor=key
+    )
+    occurrence = out["occurrences"][0]
+    attempt = claim(db, occurrence, at_us=at)
+    intent(db, attempt, at_us=at + 1)
+    settle(db, attempt, outcome="success", at_us=at + 2)
+    oid = str(occurrence["occurrence_id"])
+    assert must_get_occurrence(db, oid)["state"] == "succeeded"
+    # Inject a simulated cursor rollback in a disposable synthetic DB only:
+    # replay must not mutate the existing terminal occurrence.
+    db._db.execute(
+        "UPDATE triggers SET cursor_key=NULL,row_version=row_version+1 "
+        "WHERE trigger_id=?",
+        (t["trigger_id"],),
+    )
+    current = db.get_trigger(str(t["trigger_id"]))
+    assert current is not None
+    replay = _d2a_apply(
+        db,
+        current,
+        (ScanDecision(key, at, "ready"),),
+        now_us=at + 3,
+        next_cursor=key,
+    )
+    assert replay["occurrences"][0]["state"] == "succeeded"
+    assert replay["occurrences"][0]["occurrence_id"] == oid
+    assert must_get_occurrence(db, oid)["state"] == "succeeded"
+    assert len(db.get_attempts(oid)) == 1
+    assert len(db.get_receipts(oid)) == 1
+
+
+def test_d2a_skip_precreation_never_allows_future_date(db: JobStore) -> None:
+    t = _d2a_fixture_one_shot(db)
+    key = _d2a_one_key(t)
+    run_at = int(t["run_at_us"])
+    assert_code(
+        "INVALID_PRECREATION_SKIP",
+        lambda: _d2a_apply(
+            db,
+            t,
+            (ScanDecision(key, run_at, "skip_precreation", "SKIP_PRECREATION"),),
+            now_us=run_at,
+            next_cursor=key,
+        ),
+    )
+    assert db.get_trigger(str(t["trigger_id"])) == t
+
+
+def test_d2a_batch_types_and_cursor_bounds_fail_closed(db: JobStore) -> None:
+    t = _d2a_fixture_one_shot(db)
+    key = _d2a_one_key(t)
+    slot = ScanDecision(key, int(t["run_at_us"]), "ready")
+    for invalid in ([slot], "not-a-tuple", None, (slot,) * 33):
+        assert_code(
+            "INVALID_SCHEDULE_BATCH",
+            lambda invalid=invalid: db.apply_schedule_batch(
+                str(t["trigger_id"]),
+                expected_generation=1,
+                expected_version=0,
+                expected_fingerprint=str(t["fingerprint"]),
+                expected_cursor_key=None,
+                decisions=invalid,
+                next_cursor_key=key,
+                now_us=int(t["run_at_us"]),
+            ),
+        )
+    assert db.get_trigger(str(t["trigger_id"])) == t
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+
+
+def test_d2a_precreation_skip_refuses_an_existing_occurrence(db: JobStore) -> None:
+    trigger = _d2a_fixture_one_shot(
+        db,
+        created_at=NOW + 5_000_000,
+        run_at=NOW + 2_000_000,
+    )
+    key = _d2a_one_key(trigger)
+    preexisting = db.materialize_occurrence(
+        OccurrenceSpec(str(trigger["trigger_id"]), 1, key, NOW + 2_000_000),
+        now_us=NOW + 5_000_000,
+    )
+    assert_code(
+        "PRECREATION_SLOT_CONFLICT",
+        lambda: _d2a_apply(
+            db,
+            trigger,
+            (
+                ScanDecision(
+                    key, NOW + 2_000_000, "skip_precreation", "SKIP_PRECREATION"
+                ),
+            ),
+            now_us=NOW + 5_000_000,
+            next_cursor=key,
+        ),
+    )
+    assert db.get_trigger(str(trigger["trigger_id"])) == trigger
+    assert db.get_occurrence(str(preexisting["occurrence_id"])) == preexisting
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 1
+
+
+def test_d2a_invalid_decision_types_return_stable_error() -> None:
+    assert_code(
+        "INVALID_SCHEDULE_DECISION",
+        lambda: ScanDecision("synthetic", NOW, cast(Any, [])),
+    )
+    assert_code(
+        "INVALID_SCHEDULE_REASON",
+        lambda: ScanDecision("synthetic", NOW, "missed", cast(Any, [])),
+    )
+    assert_code(
+        "INVALID_SCHEDULE_REASON",
+        lambda: ScanDecision("synthetic", NOW, "ready", "OTHER"),
+    )
+    assert_code(
+        "INVALID_SCHEDULE_REASON",
+        lambda: ScanDecision("synthetic", NOW, "missed", "UNRECOGNIZED"),
+    )
+
+
+def test_d2a_rejects_invented_gap_and_wrong_local_hour(db: JobStore) -> None:
+    t = _d2a_fixture_daily(db)
+    day = date(2026, 11, 8)
+    at = _d2a_daily_at(day)
+    assert_code(
+        "INVALID_GAP_DISPOSITION",
+        lambda: _d2a_apply(
+            db,
+            t,
+            (ScanDecision(day.isoformat(), at, "missed", "NONEXISTENT_LOCAL_TIME"),),
+            now_us=at,
+            next_cursor=day.isoformat(),
+        ),
+    )
+    assert_code(
+        "SCHEDULE_TIME_MISMATCH",
+        lambda: _d2a_apply(
+            db,
+            t,
+            (ScanDecision(day.isoformat(), at + 60_000_000, "ready"),),
+            now_us=at + 60_000_000,
+            next_cursor=day.isoformat(),
+        ),
+    )
+    assert db.get_trigger(str(t["trigger_id"])) == t
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+
+
+def test_d2a_new_york_fold_accepts_only_first_utc_instant(
+    db: JobStore,
+) -> None:
+    ny = ZoneInfo("America/New_York")
+    first_date = date(2026, 10, 31)
+    fold_date = date(2026, 11, 1)
+    start = _d2a_to_us(datetime(2026, 10, 31, 1, 30, tzinfo=ny, fold=0))
+    fold0 = _d2a_to_us(datetime(2026, 11, 1, 1, 30, tzinfo=ny, fold=0))
+    fold1 = _d2a_to_us(datetime(2026, 11, 1, 1, 30, tzinfo=ny, fold=1))
+    assert fold0 + 3_600_000_000 == fold1
+    job = db.create_job(
+        mock_job(job_key="job:d2a:fold"),
+        now_us=start,
+    )
+    t = db.create_trigger(
+        TriggerSpec(
+            "trigger:d2a:fold",
+            str(job["job_id"]),
+            "daily",
+            timezone_name="America/New_York",
+            local_hhmm="01:30",
+        ),
+        now_us=start,
+    )
+    bad = (
+        ScanDecision(first_date.isoformat(), start, "missed", "MISFIRE_TOO_OLD"),
+        ScanDecision(fold_date.isoformat(), fold1, "ready"),
+    )
+    assert_code(
+        "SCHEDULE_TIME_MISMATCH",
+        lambda: _d2a_apply(db, t, bad, now_us=fold1, next_cursor=fold_date.isoformat()),
+    )
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+    assert db.get_trigger(str(t["trigger_id"])) == t
+    good = (
+        ScanDecision(first_date.isoformat(), start, "missed", "MISFIRE_TOO_OLD"),
+        ScanDecision(fold_date.isoformat(), fold0, "ready"),
+    )
+    result = _d2a_apply(
+        db,
+        t,
+        good,
+        now_us=fold0,
+        next_cursor=fold_date.isoformat(),
+    )
+    assert [x["state"] for x in result["occurrences"]] == ["missed", "ready"]
+    assert result["occurrences"][1]["scheduled_at_us"] == fold0
+    assert result["trigger"]["cursor_key"] == fold_date.isoformat()
+
+
+def test_d2a_precreation_skip_requires_configured_daily_time(db: JobStore) -> None:
+    day = date(2026, 11, 8)
+    noon = _d2a_daily_at(day, hour=12)
+    t = _d2a_fixture_daily(db, created_at=noon)
+    wrong = _d2a_daily_at(day, hour=8)
+    assert_code(
+        "SCHEDULE_TIME_MISMATCH",
+        lambda: _d2a_apply(
+            db,
+            t,
+            (
+                ScanDecision(
+                    day.isoformat(), wrong, "skip_precreation", "SKIP_PRECREATION"
+                ),
+            ),
+            now_us=noon,
+            next_cursor=day.isoformat(),
+        ),
+    )
+    assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
+    assert db.get_trigger(str(t["trigger_id"])) == t
