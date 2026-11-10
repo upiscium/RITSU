@@ -521,6 +521,44 @@ def _view(row: sqlite3.Row | None) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+@dataclass(frozen=True, slots=True)
+class GuardedMockIntentSnapshot:
+    """Optimistic identity of a *post-claim* synthetic Attempt.
+
+    This is NOT PolicyGate authorization, actor authentication, or a bearer
+    grant. It only fences a trusted test Host's exact Store readback against
+    concurrently changed persisted Job/Trigger/Occurrence state.
+    """
+
+    occurrence_id: str
+    trigger_id: str
+    job_id: str
+    worker_id: str
+    generation: int
+    occurrence_version: int
+    trigger_version: int
+    job_version: int
+    job_fingerprint: str
+    trigger_fingerprint: str
+    action_fingerprint: str
+
+    def __post_init__(self) -> None:
+        for name in ("occurrence_id", "trigger_id", "job_id", "worker_id"):
+            _ident(getattr(self, name))
+        if type(self.generation) is not int or not 1 <= self.generation < 2**63:
+            raise StoreError("INVALID_GENERATION")
+        for name in ("occurrence_version", "trigger_version", "job_version"):
+            value = getattr(self, name)
+            if type(value) is not int or not 0 <= value < 2**63:
+                raise StoreError("INVALID_SNAPSHOT_VERSION")
+        for name in (
+            "job_fingerprint",
+            "trigger_fingerprint",
+            "action_fingerprint",
+        ):
+            _sha(getattr(self, name))
+
+
 class JobStore:
     """Bounded local SQLite bookkeeping; NOT a production authority service.
 
@@ -1331,6 +1369,222 @@ class JobStore:
                 ).fetchone()
             )
 
+    def commit_guarded_mock_effect_intent(
+        self,
+        attempt_id: str,
+        *,
+        lease_epoch: int,
+        at_us: int,
+        request_digest: str,
+        expected: GuardedMockIntentSnapshot,
+    ) -> dict[str, Any]:
+        """Atomically guard a *synthetic* Mock intent, without running an effect.
+
+        Checks the current persisted Job/Trigger/Occurrence + Attempt state and
+        exact schedule deadline under ONE BEGIN IMMEDIATE transaction before
+        writing intent. The caller-provided timestamp is trusted-host-injected
+        test time, NOT an authoritative real-world clock. Likewise, a digest
+        and snapshot are only correlation/CAS, NEVER Policy Gate permission.
+
+        This is a new guarded D3 entrypoint, NOT a retrofit of the D1 legacy
+        commit_effect_intent() API. Future mock runners must use ONLY this API.
+        No code here authenticates an actor, calls a PolicyGate, or executes.
+        """
+        _ident(attempt_id)
+        _us(at_us)
+        _sha(request_digest)
+        if type(lease_epoch) is not int or not 1 <= lease_epoch < 2**63:
+            raise StoreError("STALE_LEASE")
+        if type(expected) is not GuardedMockIntentSnapshot:
+            raise StoreError("INVALID_GUARDED_SNAPSHOT")
+
+        with self._tx() as db:
+            attempt = db.execute(
+                "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
+            ).fetchone()
+            if attempt is None:
+                raise StoreError("ATTEMPT_NOT_FOUND")
+            if attempt["occurrence_id"] != expected.occurrence_id:
+                raise StoreError("GUARDED_BINDING_MISMATCH")
+            occurrence = db.execute(
+                "SELECT * FROM occurrences WHERE occurrence_id=?",
+                (expected.occurrence_id,),
+            ).fetchone()
+            if occurrence is None:
+                raise StoreError("OCCURRENCE_NOT_FOUND")
+            # After claim_ready(), the Occurrence version was incremented.
+            if occurrence["row_version"] != expected.occurrence_version:
+                raise StoreError("STALE_OCCURRENCE")
+            if (
+                attempt["state"] != "running"
+                or occurrence["state"] != "running"
+                or attempt["lease_epoch"] != lease_epoch
+                or occurrence["lease_epoch"] != lease_epoch
+                or attempt["worker_id"] != expected.worker_id
+                or occurrence["attempt_count"] != attempt["attempt_no"]
+                or attempt["intent_at_us"] is not None
+                or attempt["intent_digest"] is not None
+                or at_us >= attempt["lease_until_us"]
+            ):
+                raise StoreError("STALE_LEASE")
+            if at_us < attempt["created_at_us"] or at_us < occurrence["updated_at_us"]:
+                raise StoreError("TIME_ORDER_VIOLATION")
+
+            if (
+                occurrence["trigger_id"] != expected.trigger_id
+                or occurrence["job_id"] != expected.job_id
+            ):
+                raise StoreError("GUARDED_BINDING_MISMATCH")
+            trigger = db.execute(
+                "SELECT * FROM triggers WHERE trigger_id=?",
+                (expected.trigger_id,),
+            ).fetchone()
+            job = db.execute(
+                "SELECT * FROM jobs WHERE job_id=?", (expected.job_id,)
+            ).fetchone()
+            if trigger is None or trigger["enabled"] != 1:
+                raise StoreError("TRIGGER_UNAVAILABLE")
+            if job is None or job["enabled"] != 1:
+                raise StoreError("JOB_UNAVAILABLE")
+            if trigger["job_id"] != job["job_id"]:
+                raise StoreError("GUARDED_BINDING_MISMATCH")
+            if (
+                trigger["generation"] != expected.generation
+                or occurrence["generation"] != expected.generation
+            ):
+                raise StoreError("GENERATION_MISMATCH")
+            if trigger["row_version"] != expected.trigger_version:
+                raise StoreError("STALE_TRIGGER")
+            if job["row_version"] != expected.job_version:
+                raise StoreError("STALE_JOB")
+
+            # A stored fingerprint cannot be trusted without recomputing it
+            # from the present persisted immutable fields in the same tx.
+            try:
+                current_job = JobSpec(
+                    job_key=job["job_key"],
+                    capability_id=job["capability_id"],
+                    capability_version=job["capability_version"],
+                    operation=job["operation"],
+                    effect=job["effect"],
+                    scope_label=job["scope_label"],
+                    resource_id=job["resource_id"],
+                    arguments_json=job["arguments_json"],
+                    actor_ref=job["actor_ref"],
+                    max_attempts=job["max_attempts"],
+                )
+                current_trigger = TriggerSpec(
+                    trigger_key=trigger["trigger_key"],
+                    job_id=trigger["job_id"],
+                    kind=trigger["kind"],
+                    generation=trigger["generation"],
+                    run_at_us=trigger["run_at_us"],
+                    timezone_name=trigger["timezone_name"],
+                    local_hhmm=trigger["local_hhmm"],
+                    misfire_grace_us=trigger["misfire_grace_us"],
+                )
+                spec = OccurrenceSpec(
+                    trigger_id=occurrence["trigger_id"],
+                    generation=occurrence["generation"],
+                    slot_key=occurrence["slot_key"],
+                    scheduled_at_us=occurrence["scheduled_at_us"],
+                    deadline_at_us=occurrence["deadline_at_us"],
+                )
+            except (StoreError, TypeError, ValueError, OverflowError) as exc:
+                raise StoreError("PERSISTED_GUARDED_DRIFT") from exc
+            if current_job.fingerprint != job["fingerprint"]:
+                raise StoreError("PERSISTED_JOB_DRIFT")
+            if current_trigger.fingerprint != trigger["fingerprint"]:
+                raise StoreError("PERSISTED_TRIGGER_DRIFT")
+            if job["fingerprint"] != expected.job_fingerprint:
+                raise StoreError("JOB_DRIFT")
+            if trigger["fingerprint"] != expected.trigger_fingerprint:
+                raise StoreError("TRIGGER_DRIFT")
+            fingerprint = _record_fingerprint(
+                (
+                    job["fingerprint"],
+                    trigger["fingerprint"],
+                    occurrence["generation"],
+                    spec.slot_key,
+                    spec.scheduled_at_us,
+                    spec.deadline_at_us,
+                )
+            )
+            if fingerprint != occurrence["action_fingerprint"]:
+                raise StoreError("PERSISTED_OCCURRENCE_DRIFT")
+            if fingerprint != expected.action_fingerprint:
+                raise StoreError("OCCURRENCE_DRIFT")
+
+            scheduled = spec.scheduled_at_us
+            if scheduled < trigger["created_at_us"] or scheduled < job["created_at_us"]:
+                raise StoreError("PRECREATION_SLOT")
+            if current_trigger.kind == "one_shot":
+                if (
+                    spec.slot_key != f"once:{current_trigger.run_at_us}"
+                    or scheduled != current_trigger.run_at_us
+                ):
+                    raise StoreError("INVALID_SCHEDULE_SLOT")
+            elif current_trigger.kind == "daily":
+                if (
+                    current_trigger.timezone_name is None
+                    or current_trigger.local_hhmm is None
+                ):
+                    raise StoreError("PERSISTED_TRIGGER_DRIFT")
+                day = _daily_civil_date(spec.slot_key)
+                try:
+                    stamp, is_gap = _expected_daily_stamp(
+                        day, current_trigger.timezone_name, current_trigger.local_hhmm
+                    )
+                except OverflowError as exc:
+                    raise StoreError("UNSUPPORTED_SCHEDULE_TIME") from exc
+                if stamp != scheduled:
+                    raise StoreError("SCHEDULE_TIME_MISMATCH")
+                if is_gap:
+                    raise StoreError("NONEXISTENT_LOCAL_TIME")
+            elif current_trigger.kind != "manual":
+                raise StoreError("TRIGGER_NOT_SCHEDULABLE")
+
+            if current_trigger.kind == "manual":
+                if spec.deadline_at_us is None:
+                    raise StoreError("MANUAL_DEADLINE_REQUIRED")
+                last_eligible = spec.deadline_at_us
+            else:
+                # If nominal + grace is outside SQLite's signed int64 domain,
+                # refuse rather than imply an effectively unbounded deadline.
+                last_eligible = scheduled + current_trigger.misfire_grace_us
+                if last_eligible >= 2**63:
+                    raise StoreError("EFFECT_DEADLINE_OVERFLOW")
+                if spec.deadline_at_us is not None:
+                    last_eligible = min(last_eligible, spec.deadline_at_us)
+            if at_us < scheduled:
+                raise StoreError("NOT_DUE")
+            if at_us > last_eligible:
+                raise StoreError("EFFECT_DEADLINE_EXCEEDED")
+
+            updated = db.execute(
+                "UPDATE attempts SET intent_at_us=?,intent_digest=? "
+                "WHERE attempt_id=? AND occurrence_id=? AND state='running' "
+                "AND lease_epoch=? AND worker_id=? "
+                "AND intent_at_us IS NULL AND intent_digest IS NULL "
+                "AND lease_until_us>?",
+                (
+                    at_us,
+                    request_digest,
+                    attempt_id,
+                    expected.occurrence_id,
+                    lease_epoch,
+                    expected.worker_id,
+                    at_us,
+                ),
+            )
+            if updated.rowcount != 1:
+                raise StoreError("STALE_LEASE")
+            confirmed = db.execute(
+                "SELECT * FROM attempts WHERE attempt_id=?", (attempt_id,)
+            ).fetchone()
+            assert confirmed is not None
+            return dict(confirmed)
+
     def commit_effect_intent(
         self,
         attempt_id: str,
@@ -1339,7 +1593,12 @@ class JobStore:
         at_us: int,
         request_digest: str,
     ) -> dict[str, Any]:
-        """Durably record intent BEFORE any future MockExecutor call (D3)."""
+        """D1 compatibility-only intent recorder; NOT guarded D3 Mock admission.
+
+        This legacy method does not recheck Job/Trigger enablement, immutable
+        action bindings or the effect-time schedule deadline. D3 Mock runners
+        MUST use commit_guarded_mock_effect_intent(), never this method.
+        """
         _ident(attempt_id)
         _us(at_us)
         _sha(request_digest)

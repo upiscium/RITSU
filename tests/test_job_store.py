@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -13,6 +14,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from src.job_store import (
+    GuardedMockIntentSnapshot,
     JobSpec,
     JobStore,
     OccurrenceSpec,
@@ -20,6 +22,7 @@ from src.job_store import (
     StoreError,
     TriggerKind,
     TriggerSpec,
+    _record_fingerprint,
 )
 
 NOW = 1_800_000_000_000_000
@@ -2048,3 +2051,787 @@ def test_d2a_precreation_skip_requires_configured_daily_time(db: JobStore) -> No
     )
     assert db._db.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0] == 0
     assert db.get_trigger(str(t["trigger_id"])) == t
+
+
+# D3A R1: guarded *Store-only* effect intent, strictly synthetic and unexecuted.
+# These tests assert no PolicyGate/MockExecutor or real provider calls.
+
+
+def _d3a_fixture(
+    db: JobStore,
+    *,
+    kind: str = "one_shot",
+    name: str = "base",
+    grace_us: int = 1_000_000,
+    deadline_at_us: int | None = None,
+    lease_us: int = 10_000_000,
+    claim_delay_us: int = 0,
+) -> dict[str, Any]:
+    if kind == "daily":
+        due = _d2a_to_us(datetime(2026, 11, 9, 9, tzinfo=UTC))
+        created = due - 3_600_000_000
+    else:
+        created = NOW
+        due = NOW + 1_000_000
+    job = db.create_job(mock_job(job_key=f"job:d3a:{name}"), now_us=created)
+    t = db.create_trigger(
+        TriggerSpec(
+            f"trigger:d3a:{name}",
+            str(job["job_id"]),
+            kind,  # type: ignore[arg-type]
+            run_at_us=due if kind == "one_shot" else None,
+            timezone_name="Etc/UTC" if kind == "daily" else None,
+            local_hhmm="09:00" if kind == "daily" else None,
+            misfire_grace_us=grace_us,
+        ),
+        now_us=created,
+    )
+    key = (
+        f"once:{due}"
+        if kind == "one_shot"
+        else "2026-11-09"
+        if kind == "daily"
+        else f"manual:{name}"
+    )
+    if kind != "manual" and deadline_at_us is None:
+        recorded = db.apply_schedule_batch(
+            str(t["trigger_id"]),
+            expected_generation=int(t["generation"]),
+            expected_version=int(t["row_version"]),
+            expected_fingerprint=str(t["fingerprint"]),
+            expected_cursor_key=None,
+            decisions=(ScanDecision(key, due, "ready"),),
+            next_cursor_key=key,
+            now_us=due,
+        )["occurrences"][0]
+    else:
+        recorded = db.materialize_occurrence(
+            OccurrenceSpec(str(t["trigger_id"]), 1, key, due, deadline_at_us),
+            now_us=created,
+        )
+        recorded = db.move_pre_effect(
+            str(recorded["occurrence_id"]),
+            expected_version=int(recorded["row_version"]),
+            next_state="ready",
+            at_us=due,
+        )
+    return _d3a_claim_prepared(db, recorded, due + claim_delay_us, lease_us)
+
+
+def _d3a_claim_prepared(
+    db: JobStore, occurrence: dict[str, Any], at_us: int, lease_us: int = 10_000_000
+) -> dict[str, Any]:
+    attempt = db.claim_ready(
+        str(occurrence["occurrence_id"]),
+        expected_version=int(occurrence["row_version"]),
+        worker_id="worker:d3a",
+        at_us=at_us,
+        lease_until_us=at_us + lease_us,
+    )
+    current = db.get_occurrence(str(occurrence["occurrence_id"]))
+    assert current is not None
+    job = db.get_job(str(current["job_id"]))
+    trigger = db.get_trigger(str(current["trigger_id"]))
+    assert job is not None and trigger is not None
+    snap = GuardedMockIntentSnapshot(
+        occurrence_id=str(current["occurrence_id"]),
+        trigger_id=str(trigger["trigger_id"]),
+        job_id=str(job["job_id"]),
+        worker_id=str(attempt["worker_id"]),
+        generation=int(current["generation"]),
+        occurrence_version=int(current["row_version"]),
+        trigger_version=int(trigger["row_version"]),
+        job_version=int(job["row_version"]),
+        job_fingerprint=str(job["fingerprint"]),
+        trigger_fingerprint=str(trigger["fingerprint"]),
+        action_fingerprint=str(current["action_fingerprint"]),
+    )
+    return {
+        "attempt": attempt,
+        "occurrence": current,
+        "trigger": trigger,
+        "job": job,
+        "expected": snap,
+        "claimed_at": at_us,
+    }
+
+
+def _d3a_intent(
+    db: JobStore,
+    case: dict[str, Any],
+    *,
+    at_us: int | None = None,
+    expected: GuardedMockIntentSnapshot | None = None,
+) -> dict[str, Any]:
+    attempt = case["attempt"]
+    return db.commit_guarded_mock_effect_intent(
+        str(attempt["attempt_id"]),
+        lease_epoch=int(attempt["lease_epoch"]),
+        at_us=case["claimed_at"] if at_us is None else at_us,
+        request_digest=SHA,
+        expected=case["expected"] if expected is None else expected,
+    )
+
+
+def _d3a_reject(
+    db: JobStore,
+    case: dict[str, Any],
+    code: str,
+    *,
+    at_us: int | None = None,
+    expected: GuardedMockIntentSnapshot | None = None,
+) -> None:
+    assert_code(code, lambda: _d3a_intent(db, case, at_us=at_us, expected=expected))
+    attempts = db.get_attempts(str(case["occurrence"]["occurrence_id"]))
+    assert len(attempts) == 1 and attempts[0]["intent_at_us"] is None
+    assert attempts[0]["intent_digest"] is None
+    assert db.get_receipts(str(case["occurrence"]["occurrence_id"])) == []
+
+
+@pytest.mark.parametrize("kind", ["one_shot", "daily"])
+@pytest.mark.parametrize(
+    ("late_us", "expected_code"),
+    [(0, None), (1_000_000, None), (1_000_001, "EFFECT_DEADLINE_EXCEEDED")],
+)
+def test_d3a_auto_effect_grace_is_checked_at_intent_not_claim(
+    db: JobStore, kind: str, late_us: int, expected_code: str | None
+) -> None:
+    case = _d3a_fixture(db, kind=kind)
+    assert case["occurrence"]["deadline_at_us"] is None
+    when = case["claimed_at"] + late_us
+    if expected_code is not None:
+        _d3a_reject(db, case, expected_code, at_us=when)
+    else:
+        persisted = _d3a_intent(db, case, at_us=when)
+        assert persisted["intent_at_us"] == when
+        assert persisted["intent_digest"] == SHA
+        assert db.get_receipts(str(case["occurrence"]["occurrence_id"])) == []
+
+
+@pytest.mark.parametrize(
+    ("deadline_delta", "late_us", "expected_code"),
+    [
+        (None, 0, "MANUAL_DEADLINE_REQUIRED"),
+        (1_000_000, 1_000_000, None),
+        (1_000_000, 1_000_001, "EFFECT_DEADLINE_EXCEEDED"),
+    ],
+)
+def test_d3a_manual_needs_explicit_durable_deadline_and_inclusive_upper_bound(
+    db: JobStore, deadline_delta: int | None, late_us: int, expected_code: str | None
+) -> None:
+    due = NOW + 1_000_000
+    case = _d3a_fixture(
+        db,
+        kind="manual",
+        deadline_at_us=due + deadline_delta if deadline_delta is not None else None,
+    )
+    when = due + late_us
+    if expected_code:
+        _d3a_reject(db, case, expected_code, at_us=when)
+    else:
+        assert _d3a_intent(db, case, at_us=when)["intent_at_us"] == when
+
+
+def test_d3a_automatic_explicit_deadline_is_stricter_than_grace(db: JobStore) -> None:
+    due = NOW + 1_000_000
+    case = _d3a_fixture(db, grace_us=2_000_000, deadline_at_us=due + 500_000)
+    _d3a_reject(db, case, "EFFECT_DEADLINE_EXCEEDED", at_us=due + 500_001)
+    assert _d3a_intent(db, case, at_us=due + 500_000)["intent_at_us"] == due + 500_000
+
+
+@pytest.mark.parametrize("kind", ["job", "trigger"])
+def test_d3a_disabled_job_or_trigger_after_claim_rejected(
+    db: JobStore, kind: str
+) -> None:
+    case = _d3a_fixture(db)
+    table, key, row_id, code = (
+        ("jobs", "job_id", case["job"]["job_id"], "JOB_UNAVAILABLE")
+        if kind == "job"
+        else (
+            "triggers",
+            "trigger_id",
+            case["trigger"]["trigger_id"],
+            "TRIGGER_UNAVAILABLE",
+        )
+    )
+    db._db.execute(f"UPDATE {table} SET enabled=0 WHERE {key}=?", (row_id,))
+    _d3a_reject(db, case, code)
+
+
+@pytest.mark.parametrize(
+    ("kind", "column", "value", "code"),
+    [
+        ("job", "arguments_json", '{"item":"B"}', "PERSISTED_JOB_DRIFT"),
+        ("job", "resource_id", "B", "PERSISTED_JOB_DRIFT"),
+        ("job", "capability_version", "1.0.1", "PERSISTED_JOB_DRIFT"),
+        ("trigger", "misfire_grace_us", 1_000_001, "PERSISTED_TRIGGER_DRIFT"),
+        ("occurrence", "action_fingerprint", "b" * 64, "PERSISTED_OCCURRENCE_DRIFT"),
+    ],
+)
+def test_d3a_stale_immutable_field_without_fingerprint_update_rejected(
+    db: JobStore, kind: str, column: str, value: str | int, code: str
+) -> None:
+    case = _d3a_fixture(db)
+    table, key, row_id = {
+        "job": ("jobs", "job_id", case["job"]["job_id"]),
+        "trigger": ("triggers", "trigger_id", case["trigger"]["trigger_id"]),
+        "occurrence": (
+            "occurrences",
+            "occurrence_id",
+            case["occurrence"]["occurrence_id"],
+        ),
+    }[kind]
+    assert column in {
+        "arguments_json",
+        "resource_id",
+        "capability_version",
+        "misfire_grace_us",
+        "action_fingerprint",
+    }
+    db._db.execute(f"UPDATE {table} SET {column}=? WHERE {key}=?", (value, row_id))
+    _d3a_reject(db, case, code)
+
+
+def test_d3a_consistently_changed_job_fingerprint_still_rejects_old_claim(
+    db: JobStore,
+) -> None:
+    case = _d3a_fixture(db)
+    revised = mock_job(arguments_json='{"item":"B"}')
+    db._db.execute(
+        "UPDATE jobs SET arguments_json=?,fingerprint=? WHERE job_id=?",
+        (revised.arguments_json, revised.fingerprint, case["job"]["job_id"]),
+    )
+    _d3a_reject(db, case, "JOB_DRIFT")
+
+
+def test_d3a_consistently_changed_trigger_fingerprint_rejects_old_claim(
+    db: JobStore,
+) -> None:
+    case = _d3a_fixture(db)
+    trigger = case["trigger"]
+    revised_grace = trigger["misfire_grace_us"] + 200_000
+    revised = TriggerSpec(
+        trigger["trigger_key"],
+        trigger["job_id"],
+        trigger["kind"],
+        generation=trigger["generation"],
+        run_at_us=trigger["run_at_us"],
+        timezone_name=trigger["timezone_name"],
+        local_hhmm=trigger["local_hhmm"],
+        misfire_grace_us=revised_grace,
+    )
+    db._db.execute(
+        "UPDATE triggers SET misfire_grace_us=?,fingerprint=? WHERE trigger_id=?",
+        (revised_grace, revised.fingerprint, trigger["trigger_id"]),
+    )
+    _d3a_reject(db, case, "TRIGGER_DRIFT")
+
+
+def test_d3a_consistently_changed_occurrence_fingerprint_rejects_stale_claim(
+    db: JobStore,
+) -> None:
+    case = _d3a_fixture(db)
+    due = case["claimed_at"]
+    tighter = due + 500_000
+    fingerprint = _record_fingerprint(
+        (
+            case["job"]["fingerprint"],
+            case["trigger"]["fingerprint"],
+            1,
+            case["occurrence"]["slot_key"],
+            due,
+            tighter,
+        )
+    )
+    db._db.execute(
+        "UPDATE occurrences SET deadline_at_us=?,action_fingerprint=? "
+        "WHERE occurrence_id=?",
+        (tighter, fingerprint, case["occurrence"]["occurrence_id"]),
+    )
+    _d3a_reject(db, case, "OCCURRENCE_DRIFT")
+
+
+@pytest.mark.parametrize(
+    ("table", "key", "code"),
+    [
+        ("jobs", "job_id", "STALE_JOB"),
+        ("triggers", "trigger_id", "STALE_TRIGGER"),
+        ("occurrences", "occurrence_id", "STALE_OCCURRENCE"),
+    ],
+)
+def test_d3a_row_version_cas_rejects_changed_snapshots(
+    db: JobStore, table: str, key: str, code: str
+) -> None:
+    case = _d3a_fixture(db)
+    obj = {
+        "jobs": case["job"],
+        "triggers": case["trigger"],
+        "occurrences": case["occurrence"],
+    }[table]
+    db._db.execute(
+        f"UPDATE {table} SET row_version=row_version+1 WHERE {key}=?",
+        (obj[key],),
+    )
+    _d3a_reject(db, case, code)
+
+
+def test_d3a_trigger_generation_reconfiguration_after_claim_rejected(
+    db: JobStore,
+) -> None:
+    case = _d3a_fixture(db)
+    db._db.execute(
+        "UPDATE triggers SET generation=2 WHERE trigger_id=?",
+        (case["trigger"]["trigger_id"],),
+    )
+    _d3a_reject(db, case, "GENERATION_MISMATCH")
+
+
+@pytest.mark.parametrize("mutation", ["worker", "attempt_no", "lease_epoch"])
+def test_d3a_attempt_ownership_fenced_after_claim(db: JobStore, mutation: str) -> None:
+    case = _d3a_fixture(db)
+    if mutation == "worker":
+        db._db.execute(
+            "UPDATE attempts SET worker_id='worker:other' WHERE attempt_id=?",
+            (case["attempt"]["attempt_id"],),
+        )
+    elif mutation == "attempt_no":
+        db._db.execute(
+            "UPDATE occurrences SET attempt_count=2 WHERE occurrence_id=?",
+            (case["occurrence"]["occurrence_id"],),
+        )
+    else:
+        db._db.execute(
+            "UPDATE occurrences SET lease_epoch=2 WHERE occurrence_id=?",
+            (case["occurrence"]["occurrence_id"],),
+        )
+    _d3a_reject(db, case, "STALE_LEASE")
+
+
+def test_d3a_snapshot_cannot_be_reused_for_another_attempt(
+    db: JobStore,
+) -> None:
+    first = _d3a_fixture(db, name="a")
+    second = _d3a_fixture(db, name="b")
+    _d3a_reject(db, first, "GUARDED_BINDING_MISMATCH", expected=second["expected"])
+
+
+@pytest.mark.parametrize(
+    ("change", "value", "error"),
+    [
+        ("generation", 0, "INVALID_GENERATION"),
+        ("generation", 2**63, "INVALID_GENERATION"),
+        ("generation", True, "INVALID_GENERATION"),
+        ("occurrence_version", -1, "INVALID_SNAPSHOT_VERSION"),
+        ("job_version", True, "INVALID_SNAPSHOT_VERSION"),
+        ("trigger_fingerprint", "bad", "INVALID_DIGEST"),
+        ("worker_id", "", "INVALID_IDENTITY"),
+    ],
+)
+def test_d3a_snapshot_validation_is_strict(
+    db: JobStore, change: str, value: object, error: str
+) -> None:
+    case = _d3a_fixture(db)
+    assert_code(error, lambda: replace(case["expected"], **{change: value}))
+    assert (
+        db.get_attempts(str(case["occurrence"]["occurrence_id"]))[0]["intent_at_us"]
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "code"),
+    [
+        ("lease_epoch", 2, "STALE_LEASE"),
+        ("lease_epoch", True, "STALE_LEASE"),
+        ("at_us", -1, "INVALID_TIME"),
+        ("request_digest", "not-hex", "INVALID_DIGEST"),
+        ("expected", None, "INVALID_GUARDED_SNAPSHOT"),
+    ],
+)
+def test_d3a_call_validation_cannot_write_intent(
+    db: JobStore, field: str, value: object, code: str
+) -> None:
+    case = _d3a_fixture(db)
+    arguments: dict[str, Any] = {
+        "lease_epoch": case["attempt"]["lease_epoch"],
+        "at_us": case["claimed_at"],
+        "request_digest": SHA,
+        "expected": case["expected"],
+    }
+    arguments[field] = value
+    assert_code(
+        code,
+        lambda: db.commit_guarded_mock_effect_intent(
+            case["attempt"]["attempt_id"], **arguments
+        ),
+    )
+    assert (
+        db.get_attempts(str(case["occurrence"]["occurrence_id"]))[0]["intent_at_us"]
+        is None
+    )
+
+
+def test_d3a_rewind_after_claim_is_rejected_without_intent(db: JobStore) -> None:
+    case = _d3a_fixture(db, kind="manual", deadline_at_us=NOW + 6_000_000)
+    _d3a_reject(db, case, "TIME_ORDER_VIOLATION", at_us=case["claimed_at"] - 1)
+
+
+def test_d3a_at_lease_expiry_is_exclusive(db: JobStore) -> None:
+    case = _d3a_fixture(db)
+    _d3a_reject(db, case, "STALE_LEASE", at_us=case["attempt"]["lease_until_us"])
+
+
+def test_d3a_repeat_guarded_intent_never_authorizes_a_second_call(db: JobStore) -> None:
+    case = _d3a_fixture(db)
+    first = _d3a_intent(db, case)
+    assert first["intent_at_us"] == case["claimed_at"]
+    assert_code("STALE_LEASE", lambda: _d3a_intent(db, case))
+    oid = case["occurrence"]["occurrence_id"]
+    assert len(db.get_attempts(str(oid))) == 1
+    assert db.get_receipts(str(oid)) == []
+
+
+def test_d3a_guarded_post_intent_crash_recovery_stays_unknown(tmp_path: Path) -> None:
+    path = tmp_path / "guarded-crash.sqlite"
+    with JobStore(path, create=True) as first:
+        case = _d3a_fixture(first)
+        _d3a_intent(first, case)
+        oid = str(case["occurrence"]["occurrence_id"])
+        expiry = case["attempt"]["lease_until_us"]
+    with JobStore(path) as reopened:
+        recovered = reopened.recover_expired(now_us=expiry)
+        assert len(recovered) == 1
+        assert recovered[0]["state"] == "effect_unknown"
+        assert reopened.get_occurrence(oid)["state"] == "effect_unknown"  # type: ignore[index]
+        assert len(reopened.get_receipts(oid)) == 1
+        assert reopened.recover_expired(now_us=expiry + 1) == []
+
+
+@pytest.mark.parametrize(
+    ("bad_key", "bad_time", "code"),
+    [(True, False, "INVALID_SCHEDULE_SLOT"), (False, True, "INVALID_SCHEDULE_SLOT")],
+)
+def test_d3a_one_shot_exact_slot_and_nominal_time_required(
+    db: JobStore, bad_key: bool, bad_time: bool, code: str
+) -> None:
+    due = NOW + 1_000_000
+    created = NOW
+    j = db.create_job(mock_job(job_key="d3a:forge:once"), now_us=created)
+    t = db.create_trigger(
+        TriggerSpec("d3a:forge:once", str(j["job_id"]), "one_shot", run_at_us=due),
+        now_us=created,
+    )
+    key = f"once:{due + 1}" if bad_key else f"once:{due}"
+    slot_time = due + 1 if bad_time else due
+    o = db.materialize_occurrence(
+        OccurrenceSpec(str(t["trigger_id"]), 1, key, slot_time),
+        now_us=created,
+    )
+    ready_o = db.move_pre_effect(
+        o["occurrence_id"],
+        expected_version=o["row_version"],
+        next_state="ready",
+        at_us=slot_time,
+    )
+    case = _d3a_claim_prepared(db, ready_o, slot_time)
+    _d3a_reject(db, case, code)
+
+
+def test_d3a_forged_ready_dst_gap_rejected_even_with_matching_digest(
+    db: JobStore,
+) -> None:
+    zone = ZoneInfo("America/New_York")
+    created = _d2a_to_us(datetime(2026, 3, 7, 2, 30, tzinfo=zone))
+    anchor = _d2a_to_us(datetime(2026, 3, 8, 3, 0, tzinfo=zone))
+    j = db.create_job(mock_job(job_key="d3a:gap"), now_us=created)
+    t = db.create_trigger(
+        TriggerSpec(
+            "d3a:gap",
+            str(j["job_id"]),
+            "daily",
+            timezone_name="America/New_York",
+            local_hhmm="02:30",
+        ),
+        now_us=created,
+    )
+    o = db.materialize_occurrence(
+        OccurrenceSpec(t["trigger_id"], 1, "2026-03-08", anchor),
+        now_us=anchor,
+    )
+    pending = db.move_pre_effect(
+        o["occurrence_id"],
+        expected_version=o["row_version"],
+        next_state="ready",
+        at_us=anchor,
+    )
+    case = _d3a_claim_prepared(db, pending, anchor)
+    _d3a_reject(db, case, "NONEXISTENT_LOCAL_TIME")
+
+
+def test_d3a_forged_daily_second_fall_fold_rejected(db: JobStore) -> None:
+    created = _d2a_to_us(datetime(2026, 11, 1, tzinfo=UTC))
+    wrong_second = _d2a_to_us(datetime(2026, 11, 1, 6, 30, tzinfo=UTC))
+    j = db.create_job(mock_job(job_key="d3a:fall"), now_us=created)
+    t = db.create_trigger(
+        TriggerSpec(
+            "d3a:fall",
+            str(j["job_id"]),
+            "daily",
+            timezone_name="America/New_York",
+            local_hhmm="01:30",
+        ),
+        now_us=created,
+    )
+    o = db.materialize_occurrence(
+        OccurrenceSpec(t["trigger_id"], 1, "2026-11-01", wrong_second),
+        now_us=wrong_second,
+    )
+    pending = db.move_pre_effect(
+        o["occurrence_id"],
+        expected_version=o["row_version"],
+        next_state="ready",
+        at_us=wrong_second,
+    )
+    case = _d3a_claim_prepared(db, pending, wrong_second)
+    _d3a_reject(db, case, "SCHEDULE_TIME_MISMATCH")
+
+
+def test_d3a_malformed_manual_occurrence_without_due_cannot_execute(
+    db: JobStore,
+) -> None:
+    # The legacy pending/ready transition cannot create an early claim.
+    created = NOW
+    j = db.create_job(mock_job(job_key="d3a:manual:future"), now_us=created)
+    t = db.create_trigger(
+        TriggerSpec("d3a:manual:future", str(j["job_id"]), "manual"),
+        now_us=created,
+    )
+    due = created + 1_000_000
+    o = db.materialize_occurrence(
+        OccurrenceSpec(t["trigger_id"], 1, "manual:future", due, due + 2_000_000),
+        now_us=created,
+    )
+    ready_o = db.move_pre_effect(
+        o["occurrence_id"],
+        expected_version=o["row_version"],
+        next_state="ready",
+        at_us=due,
+    )
+    assert_code(
+        "NOT_DUE",
+        lambda: db.claim_ready(
+            ready_o["occurrence_id"],
+            expected_version=ready_o["row_version"],
+            worker_id="worker:d3a",
+            at_us=due - 1,
+            lease_until_us=due + 1_000_000,
+        ),
+    )
+    assert db.get_attempts(str(o["occurrence_id"])) == []
+
+
+def test_d3a_precreation_schedule_refused_after_claim(db: JobStore) -> None:
+    due = NOW + 1_000_000
+    created = due + 1_000_000
+    j = db.create_job(mock_job(job_key="d3a:precreation"), now_us=created)
+    t = db.create_trigger(
+        TriggerSpec("d3a:precreation", str(j["job_id"]), "one_shot", run_at_us=due),
+        now_us=created,
+    )
+    o = db.materialize_occurrence(
+        OccurrenceSpec(t["trigger_id"], 1, f"once:{due}", due),
+        now_us=created,
+    )
+    ready_o = db.move_pre_effect(
+        o["occurrence_id"],
+        expected_version=o["row_version"],
+        next_state="ready",
+        at_us=created,
+    )
+    case = _d3a_claim_prepared(db, ready_o, created)
+    _d3a_reject(db, case, "PRECREATION_SLOT")
+
+
+def test_d3a_effect_deadline_overflow_is_fail_closed(db: JobStore) -> None:
+    ceiling = 2**63 - 1
+    created, due = ceiling - 1_000_000, ceiling - 500_000
+    job = db.create_job(mock_job(job_key="d3a:overflow"), now_us=created)
+    t = db.create_trigger(
+        TriggerSpec(
+            "d3a:overflow",
+            str(job["job_id"]),
+            "one_shot",
+            run_at_us=due,
+            misfire_grace_us=1_000_000,
+        ),
+        now_us=created,
+    )
+    out = db.apply_schedule_batch(
+        t["trigger_id"],
+        expected_generation=1,
+        expected_version=t["row_version"],
+        expected_fingerprint=t["fingerprint"],
+        expected_cursor_key=None,
+        decisions=(ScanDecision(f"once:{due}", due, "ready"),),
+        next_cursor_key=f"once:{due}",
+        now_us=due,
+    )
+    case = _d3a_claim_prepared(db, out["occurrences"][0], due, lease_us=10_000)
+    _d3a_reject(db, case, "EFFECT_DEADLINE_OVERFLOW")
+
+
+def test_d3a_lease_epoch_mismatch_prevents_write(db: JobStore) -> None:
+    case = _d3a_fixture(db)
+    assert_code(
+        "STALE_LEASE",
+        lambda: db.commit_guarded_mock_effect_intent(
+            case["attempt"]["attempt_id"],
+            lease_epoch=case["attempt"]["lease_epoch"] + 1,
+            at_us=case["claimed_at"],
+            request_digest=SHA,
+            expected=case["expected"],
+        ),
+    )
+    assert (
+        db.get_attempts(str(case["occurrence"]["occurrence_id"]))[0]["intent_at_us"]
+        is None
+    )
+
+
+def test_d3a_two_connections_compete_for_single_guarded_intent(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "guarded-race.sqlite"
+    with JobStore(path, create=True) as first:
+        case = _d3a_fixture(first)
+        snapshot = case["expected"]
+        attempt = case["attempt"]
+        at_us = case["claimed_at"]
+        oid = case["occurrence"]["occurrence_id"]
+
+    barrier = threading.Barrier(3)
+    outputs: list[str] = []
+    lock = threading.Lock()
+
+    def contender() -> None:
+        with JobStore(path) as other:
+            barrier.wait(timeout=8)
+            try:
+                other.commit_guarded_mock_effect_intent(
+                    attempt["attempt_id"],
+                    lease_epoch=attempt["lease_epoch"],
+                    at_us=at_us,
+                    request_digest=SHA,
+                    expected=snapshot,
+                )
+                outcome = "won"
+            except StoreError as exc:
+                outcome = exc.code
+            with lock:
+                outputs.append(outcome)
+
+    runners = [threading.Thread(target=contender) for _ in range(2)]
+    for runner in runners:
+        runner.start()
+    barrier.wait(timeout=8)
+    for runner in runners:
+        runner.join(timeout=8)
+        assert not runner.is_alive()
+    assert sorted(outputs) == ["STALE_LEASE", "won"]
+    with JobStore(path) as reopened:
+        attempts = reopened.get_attempts(str(oid))
+        assert len(attempts) == 1 and attempts[0]["intent_at_us"] == at_us
+        assert reopened.get_receipts(str(oid)) == []
+
+
+def test_d3a_sql_abort_during_guarded_update_rolls_back_entire_intent(
+    db: JobStore,
+) -> None:
+    case = _d3a_fixture(db)
+    db._db.execute(
+        "CREATE TEMP TRIGGER synthetic_d3a_abort AFTER UPDATE OF intent_at_us "
+        "ON attempts BEGIN SELECT RAISE(ABORT,'synthetic_d3a_abort'); END"
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic_d3a_abort"):
+        _d3a_intent(db, case)
+    db._db.execute("DROP TRIGGER temp.synthetic_d3a_abort")
+    _d3a_reject(
+        db, case, "EFFECT_DEADLINE_EXCEEDED", at_us=case["claimed_at"] + 1_000_001
+    )
+    assert _d3a_intent(db, case)["intent_at_us"] == case["claimed_at"]
+
+
+def test_d3a_no_execution_approval_or_network_hook_in_new_store_method() -> None:
+    import inspect
+
+    method = inspect.getsource(JobStore.commit_guarded_mock_effect_intent)
+    for forbidden in (
+        "import socket",
+        "import requests",
+        "import subprocess",
+        "PolicyGate(",
+        "MockExecutor(",
+        ".invoke(",
+        "urlopen(",
+        "os.system(",
+        "self.commit_effect_intent(",
+    ):
+        assert forbidden not in method
+    assert "BEGIN IMMEDIATE" in inspect.getsource(JobStore._tx)
+
+
+def test_d3a_ignored_zero_row_conditional_update_rolls_back(
+    db: JobStore,
+) -> None:
+    """A zero-row conditional UPDATE must not masquerade as admission."""
+    case = _d3a_fixture(db)
+    db._db.execute(
+        "CREATE TEMP TRIGGER synthetic_d3a_ignore BEFORE UPDATE OF intent_at_us "
+        "ON attempts BEGIN SELECT RAISE(IGNORE); END"
+    )
+    _d3a_reject(db, case, "STALE_LEASE")
+    db._db.execute("DROP TRIGGER temp.synthetic_d3a_ignore")
+    assert _d3a_intent(db, case)["intent_at_us"] == case["claimed_at"]
+
+
+def test_d3a_rewind_after_late_claim_still_after_schedule_rejected(
+    db: JobStore,
+) -> None:
+    """A time between schedule and claim cannot be admitted postclaim."""
+    case = _d3a_fixture(db, claim_delay_us=100_000)
+    due = NOW + 1_000_000
+    assert case["claimed_at"] == due + 100_000
+    assert case["claimed_at"] - 1 >= due
+    _d3a_reject(db, case, "TIME_ORDER_VIOLATION", at_us=case["claimed_at"] - 1)
+
+
+def test_d3a_recovered_pre_intent_auto_retry_beyond_grace_is_not_an_effect_grant(
+    db: JobStore,
+) -> None:
+    """Nullable D2A deadline must NOT turn a recovered retry into open-ended intent."""
+    case = _d3a_fixture(db, grace_us=500_000, lease_us=1_000)
+    oid = str(case["occurrence"]["occurrence_id"])
+    expiry = int(case["attempt"]["lease_until_us"])
+    recovery = db.recover_expired(now_us=expiry)
+    assert len(recovery) == 1 and recovery[0]["state"] == "retry_wait"
+    waiting = db.get_occurrence(oid)
+    assert waiting is not None and waiting["deadline_at_us"] is None
+    retry_at = waiting["next_due_at_us"]
+    assert retry_at is not None and retry_at > case["claimed_at"] + 500_000
+
+    ready_again = db.move_pre_effect(
+        oid,
+        expected_version=int(waiting["row_version"]),
+        next_state="ready",
+        at_us=retry_at,
+    )
+    retried = _d3a_claim_prepared(db, ready_again, retry_at)
+    assert retried["attempt"]["attempt_no"] == 2
+    assert_code("EFFECT_DEADLINE_EXCEEDED", lambda: _d3a_intent(db, retried))
+    attempts = db.get_attempts(oid)
+    assert len(attempts) == 2
+    assert attempts[0]["intent_at_us"] is None
+    assert attempts[1]["intent_at_us"] is None
+    receipts = db.get_receipts(oid)
+    assert len(receipts) == 1
+    assert receipts[0]["category"] == "definite_no_effect_failure"
