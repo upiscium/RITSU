@@ -1,49 +1,40 @@
-# RITSU Vision / Scope v0.1
+# RITSU Vision / Scope v1
 
-Status: **Initial approved direction; implementation pending**
-Date: 2026-10-27
+Status: **Revised direction (revision `v1-2026-11-29`, Epic #18); implementation pending**
+Date: 2026-11-29
+
+旧設計（Core v0.1、自律実行基盤）は [history/](history/) に分離した。Epic #1 は Epic #18 により supersede される（扱いの確定は #19 / #20）。
 
 ## Mission
 
-RITSU（律）は、個人の情報・サービス・Home Lab・将来的な物理デバイスを安全に接続し、ユーザーの都度の指示なしでも、事前に許可された作業を継続する **Autonomous Operations & Capability Hub**。
+RITSU（律）は、**MCP サーバを安全に統合して公開する基盤**である。自作 MCP サーバ（NetBox MCP、Obsidian Gateway MCP 等）を登録・一覧化し、クライアントへ認証付きで公開し、運用管理する。
 
-Discord Bot は操作の主な窓口だが、主体ではない。Scheduler / Events が Discord 不在でも動作する。
+## 責任範囲
 
-## Confirmed principles
+- MCP サーバの明示的な登録と、登録時の Capability 取得（カタログ化）
+- サーバ別エンドポイントでの公開（ゲートウェイ）
+- クライアントアカウント・トークンによる認証と、静的な公開構成
+- compose / `.env` の管理 WebUI とアップデート手順
+- 専用 VM への配置と運用
 
-1. **SUZKA-independent**: PROJECT-SUZKA は将来、自身の Tool Calling 機能から RITSU の Capability を使う。RITSU の初期完成に SUZKA は不要。
-2. **Local control plane**: ジョブ状態、権限、監査、最小限の監視はローカルで保持・実行する。
-3. **Cloud-optional intelligence**: 停止許容な情報収集・要約・調査・開発処理には外部 LLM を積極的に使える。機密性・コスト・権限を別途判定する。
-4. **Explicit authority**: LLM は作業の提案・説明ができるが、権限の付与や承認の代替はできない。
-5. **Independent implementation**: LifeOS は設計・機能・テスト観点を参考にする。コードのコピーや派生実装は避ける。
-6. **Integration before duplication**: TSUMGI / TSUZRI / ObsidianAutomation / MUSUBI 等との責務重複を避ける。
-7. **Evidence & provenance**: 情報源、取得日時、不確実性、判断、実行結果を追跡できるようにする。
+## 責任範囲に含まれないもの
 
-## System boundaries
+- **RITSU は能動的に何かを開始しない。** 時間駆動・イベント駆動の自律実行は含めない。Job システムは廃止する。自律実行は別プロジェクト（定期実行用レジストリサーバ）として分離し、RITSU の1クライアントとして接続する。
+- 実行時認可（`allow / deny / needs_approval`）。Policy Gate は廃止する。クライアントごとの制御は認証と公開構成による静的な形で行う。具体形は未確定（#23）。
+- **Not Supported:** MCP サーバへの直接接続（バイパス）への対処。ネットワークレベルの迂回防止は Future Work。
 
-- **RITSU**: 情報源・操作先への接続、実行制御、スケジュール、権限、承認、監査。
-- **TSUMGI**: 推論・計算の外部 Provider。公開済み GA を前提とするが、API 統合は要検証。
-- **TSUZRI**: Web 情報の調査パイプライン候補。OpenCode + Codex の利用構成を評価する。
-- **OpenCode + Codex**: コーディング主体。情報収集パイプラインへの利用も想定し、実行権限を分ける。
-- **KASANE**: 任意の知識検索 Provider。現状は必須依存としない。
-- **MUSUBI / KAGARI**: 開発ワークフローと人間承認付き自己改善。
-- **PROJECT-SUZKA**: 将来の応答・認知主体。Tool Call 側が RITSU を呼び出す。
-- **ObsidianAutomation**: Vault 内の既存タスク・ノート管理の正本ルール。
-- **Discord**: ユーザーへの通知・質問・承認画面の一つ。
+## Principles
 
-## v0.1 objective
+1. **File is the source of truth:** サーバ定義の正本はホスト上のファイル（compose / `.env` / labels）。RITSU の DB に定義を複製しない。カタログは再構築可能な取得スナップショット。
+2. **Explicit registration:** 登録は管理者の明示操作のみ。未登録のサーバは公開されない。
+3. **Failure isolation:** 1つの上流サーバの障害が他の公開に影響しない。
+4. **Local-first:** 内部ネットワーク前提。ゲートウェイをインターネットへ公開しない。
+5. **Independent implementation:** LifeOS は参考資料のみ。GPL コードはコピーしない。
 
-SUZKA / KASANE なしに起動可能な最小サービスとして、永続ジョブ管理、定時トリガー、Capability 登録、Default-deny 権限、実行履歴と Discord 窓口を段階的に実現する。最初は外部サービスへの変更権限を与えず、読取・報告を中心にする。
+## Clients
 
-## Explicit non-goals for initial version
-
-- SUZKA 内部の学習、記憶、Tool Calling の実装
-- 自律的な PR merge や無審査の自己改良
-- VM/LXC の自動削除や無条件のホスト更新
-- 生活機器の自動操作と購入の自動確定
-- KASANE の再開発、TSUZRI の機能全移植
-- すべての情報源を単一 DB に移動すること
+澪、SUZKA、Opencode 経由のローカル LLM、ローカル実行の Claude Code 等。いずれも RITSU 発行のトークンで接続する。
 
 ## Open design decisions
 
-通信トランスポート（HTTP / MCP 等）、Discord 利用範囲、Vault 更新の単一書込経路、クラウドへの送信許可データ、運用用インフラ、モデルのコスト・稼働限界値は各機能の Issue で確定する。
+静的割当の具体形（#23）、管理 UI の認証方式（#24）、配置詳細（#25）、Muse コネクタ移行（#26）は各 Issue で確定する。確定前に決まったものとして扱わない。
