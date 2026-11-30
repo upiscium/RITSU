@@ -140,6 +140,23 @@ class Registry:
         _write_atomic(self._catalog, cat)
         return diff_snapshots(old, new) if old else None
 
+    def preview(self, name: str) -> tuple[CatalogSnapshot, CatalogDiff | None]:
+        """Fetch the live upstream answer WITHOUT saving or publishing anything, so an
+        administrator can judge it against the stored snapshot before approving."""
+        reg = self.registrations().get(name)
+        if reg is None:
+            raise RegistrationError("not_registered", name)
+        candidate = self._resolver(reg["stack"], reg["service"])
+        if candidate.name != name:
+            raise RegistrationError("definition_mismatch", name)
+        try:
+            raw = self._fetcher.fetch(candidate.upstream)
+        except FetchError as exc:
+            raise RegistrationError(exc.code, exc.detail) from exc
+        live = build_snapshot(name, candidate.upstream, self._now(), raw)
+        old = self.get(name)
+        return live, (diff_snapshots(old, live) if old else None)
+
     def refresh_all(self) -> dict[str, CatalogDiff | RegistrationError | None]:
         out: dict[str, CatalogDiff | RegistrationError | None] = {}
         for name in sorted(self.registrations()):
