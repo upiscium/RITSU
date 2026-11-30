@@ -40,4 +40,4 @@ Clients (澪 / SUZKA / Opencode / Claude Code ...)
 
 ## Existing code
 
-`src/` の Capability Registry、Scheduler、Job Engine 等は旧設計の実装であり、現行アーキテクチャの構成要素ではない。処分は #20 で行う（保全してから退役）。それまでは現状のまま残る。
+旧設計（Core v0.1）の Capability Registry、Scheduler、Job Engine、Policy Gate の実装は #20 で退役した。退役前の状態はタグ `archive/core-v0.1-pre-retirement` に保全している（移管パッケージはHash検証済み）。現行アーキテクチャの構成要素ではない。
