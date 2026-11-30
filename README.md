@@ -1,62 +1,25 @@
 # RITSU（律）
 
-**Autonomous Operations & Capability Hub** — ローカルを制御プレーンとする、個人向けの常駐自動化・ツール連携基盤。
+**MCP サーバ統合・公開基盤** — 自作 MCP サーバを登録・カタログ化し、認証付きでクライアントへ公開・運用管理する。
 
-> **Status: Core v0.1 in development.** Capability Registry / Tool Contract のオフライン実装は作業中です。Scheduler、Policy Gate、Discord Bot、外部サービス連携、Home Lab 制御はまだ利用できません。旧 Agent Core v3 は Project から退役させ、KAGARI v0.1.0 の外付け限定 Work Unit プロファイルを採用します。
+> **Status: 設計改訂済み（revision `v1-2026-11-29`、Epic #18）・実装はこれから。** ゲートウェイ、レジストリ、管理 UI はまだ利用できません。`src/` にあるのは旧設計（Core v0.1）の実装で、現行アーキテクチャの一部ではなく、処分は #20 で行います。
 
 ## Purpose
 
-RITSU は、スケジュールや外部イベントをきっかけに情報収集・整理・通知を実行し、将来の外部 Agent（PROJECT-SUZKA を含む）へ安全な Capability を公開します。**SUZKA が未接続でも単独で動作すること**を必須とします。
+RITSU の責任は「MCP サーバを安全に統合して公開すること」に限定します。
 
-- Core: Durable Scheduler / Event Intake / Job Execution / Capability Registry / Policy & Approval / Audit
-- Surfaces: Discord（通知・依頼・承認）、将来的には Web / Voice / MCP / SUZKA Tool Calling
-- Providers: TSUMGI、TSUZRI、OpenCode + Codex、Google Calendar、Nextcloud WebDAV、YouTube、論文データベース等
-- Infrastructure: Home Lab のインベントリ・CVE 影響評価・将来的な制約付き保守
-- Optional: KASANE（開発停止中であり依存しない）、MUSUBI/KAGARI（安定後）、SUZKA（Tool Calling 完成後）
+- 登録された MCP サーバの Capability を登録時に取得してカタログ化する
+- サーバ別エンドポイントで公開し、RITSU 発行のトークンで接続させる
+- compose / `.env` を管理 WebUI から安全装置付きで編集・アップデートする
+- サーバ定義の正本はホスト上のファイルであり、RITSU の DB に複製しない
 
-クラウド LLM は情報収集・推論・コーディングなどの**停止許容な処理**に使えますが、ジョブ状態・認可・監査・Home Lab 監視の基本動作はクラウドに依存させません。
+**RITSU は能動的に何かを開始しません。** 時間駆動・イベント駆動の自律実行は責任範囲外で、別プロジェクトに分離します（RITSU のクライアントの1つとして接続）。Job システムと Policy Gate は廃止します。旧設計（Core v0.1）は [docs/history/](docs/history/) に履歴として分離しています。Epic #1 は Epic #18 により supersede されます。
 
-## Design contracts
+## Not Supported
 
-### Offline Capability Registry
+MCP サーバへの直接接続（バイパス）への対処は **Not Supported** です。RITSU の制御と監査は RITSU 経由のリクエストにのみ適用されます。ネットワークレベルでの迂回防止は Future Work です。
 
-`src.capability_registry` provides explicit in-memory declarations only. Registry
-operations never invoke a provider, resolve a URL, open a path, or execute a
-command. Every definition has a stable ID and semantic version (versions coexist),
-provider, description, operation, effect, resource and permission scopes, and
-input/output object schemas. Duplicate ID/version pairs fail with
-`DUPLICATE_CAPABILITY`; lookup, deterministic listing, and per-version disable
-are explicit operations. Disabled definitions remain discoverable in `list`,
-but `lookup`, `validate_call`, and `validate_output` reject them with `DISABLED`.
-`validate_call` validates arguments only; `validate_output(id, version, value,
-provenance_ref=None)` independently validates supplied output data and returns a
-serializable success/error envelope. Neither API invokes a provider or executes
-anything. Provenance is an optional reference string, not evidence of trust.
-
-The deliberately supported schema subset is fail-closed: object schemas with
-`properties`, `required`, and explicit `additionalProperties: false`; primitive
-string, integer, number, and boolean values; recursively nested objects and
-arrays; and optional nonempty, type-correct, unique `enum` lists. Schemas reject
-unknown keywords at every depth, references (`$ref`/`$dynamicRef` included),
-non-JSON values, and excessive nesting. Identity, effect, scope, and metadata
-are checked at declaration time. Failures use `RegistryError.code` or a
-`CapabilityResult.error_code` (including `NOT_FOUND`, `DISABLED`,
-`INVALID_SCHEMA`, `INVALID_INPUT`, and `INVALID_VALUE`). These checks validate
-declared shape only: they are not authorization, sanitization, URL/path policy,
-or provider execution. For example, a declared string containing a URL is just
-data; an undeclared `url`, `command`, or `path` property is rejected.
-
-```python
-result = registry.validate_output("inventory.inspect", "1.0.0", {"count": 4}, "record:42")
-if result.ok:
-    print(result.to_json())
-```
-
-Envelope serialization rejects non-finite or non-JSON-safe data deterministically;
-success requires no error code and failure requires one. No schema or result
-content is interpreted as permission to perform an operation. Successful output
-results retain a detached, recursively immutable snapshot; `to_json()` serializes
-that snapshot as ordinary JSON data.
+## Documents
 
 - [Vision / Scope](docs/VISION.md)
 - [Architecture](docs/ARCHITECTURE.md)
@@ -87,9 +50,7 @@ nix develop --no-update-lock-file --command just project::check
 ## Scope boundaries
 
 - LifeOS は**参考資料のみ**。GPL コードはコピー・移植せず、RITSU の実装は独自に作成する。
-- 初期版で外部データや Home Lab に無制限の変更権限を与えない。
-- TSUZRI、TSUMGI、ObsidianAutomation の機能を無条件に再実装しない。
-- 「調査に失敗した」と「対象が存在しない」を混同しない。
+- 秘密情報・個人データ・実運用インベントリを文書やリポジトリに含めない。
 - 仕様案と完成済み実装は区別し、未完成機能を利用可能と表示しない。
 
 ## License

@@ -1,65 +1,36 @@
 # RITSU Roadmap
 
-Status: **Planning, not a release commitment**
-Date: 2026-10-27
+Status: **Planning, not a release commitment** (revision `v1-2026-11-29`, Epic #18)
+旧 Core v0.1 ロードマップは [history/CORE-V0.1-ROADMAP.md](history/CORE-V0.1-ROADMAP.md)（現行ではない）。
 
-## Foundation / bootstrap
+各項目の実装は、Issue ごとの Task 契約と Human 承認に従う。本ロードマップは一括実装の権限を与えない。
 
-- [x] Adam の `~/Documents/Programs/RITSU` に新規作業領域を確保
-- [x] KUMIKI `agent-python` を展開して初回 bootstrap
-- [x] 独立した Git 作業ツリーを初期化
-- [x] GitHub の private repository を作成し、origin に登録
-- [ ] KUMIKI の repository policy を適用・検証
-- [ ] 最初の Epic と分離された実装 Issue を確定
+## Phase 0 — 改訂の確定
 
-## Phase 1 — Local autonomous core
+- [ ] #19 設計文書の改訂（本文書群）
+- [ ] #20 Core 系部品の退役と、別プロジェクトへの移管パッケージ
 
-**Goal:** SUZKA と外部 LLM がなくても、Job を安全に定期実行し、結果を追跡できる。
+## Phase 1 — Gateway
 
-- [ ] Durable jobs, scheduler, bounded retries, idempotent receipts
-- [ ] Capability registry + tool schemas + policy gate (default deny)
-- [ ] Audit events / failure classification / health checks
-- [ ] Discord read-only command and notification surface
-- [ ] モック Adapter を用いた E2E: 再起動後に二重実行なし
+- [ ] #21 MCP Server Registry / Catalog
+- [ ] #22 MCP Gateway 公開層
+- [ ] #23 クライアントアカウント・トークンと静的割当
 
-## Phase 2 — Information and morning brief
+## Phase 2 — 管理プレーンと運用
 
-- [ ] Google Calendar / Nextcloud WebDAV から限定読取
-- [ ] 日付・期限、部分失敗、元データの出典検証
-- [ ] TSUMGI Provider と cloud-optional routing
-- [ ] TSUZRI + OpenCode / Codex 情報収集の接続評価
-- [ ] News / YouTube / paper ingestion のアダプター
-- [ ] Discord への定時報告と追跡可能なリンク
+- [ ] #24 管理プレーン（WebUI、スタック管理、アップデート）
+- [ ] #25 配置・運用基盤
+- [ ] #26 Muse コネクタ統合（`custom.ritsu`）
 
-## Phase 3 — Context and bounded action
+## Phase 3 — 細粒度化
 
-- [ ] ユーザーからの追加検索・関連情報照合
-- [ ] ObsidianAutomation と競合しない Vault 更新契約
-- [ ] 外部送信データの分類・レビュー
-- [ ] KASANE（利用可能になった場合のみ）連携
-- [ ] MUSUBI/KAGARI による自己改善提案・レビュー付き PR
+- 時期・内容は未定。Phase 1〜2 の運用結果を見て決める。
 
-## Phase 4 — Home Lab and CVE
+## Feature-level acceptance (Epic #18)
 
-- [ ] Proxmox / VM / LXC / OS / Service inventory
-- [ ] CISA KEV / NVD / Vendor advisory 収集
-- [ ] Asset と脆弱性の影響評価、誤検知検証
-- [ ] Vault への構成インベントリ反映
-- [ ] 人間承認付き更新計画 → 操作・検証・Rollback
-
-## Phase 5+ — SUZKA / Physical world
-
-- [ ] SUZKA 自身の Tool Calling から RITSU Capability API に接続
-- [ ] スコープ限定の操作権限と人間承認の継承
-- [ ] Home Assistant / センサー / 空調 / 消耗品管理
-- [ ] 事故防止・自動制御停止・外部依存障害からの復帰
-
-## Initial acceptance criteria candidates
-
-- **AC-CORE-01:** SUZKA / TSUMGI / OpenCode / Discord が使えなくても Scheduler の永続状態が失われない。
-- **AC-CORE-02:** 未登録または未承認の Capability 実行は副作用なしに拒否される。
-- **AC-CORE-03:** 再起動・再試行・APIタイムアウトでジョブまたは通知が盲目的に二重実行されない。
-- **AC-CORE-04:** 成功、失敗、データなし、取得失敗を区別し、出典が辿れる。
-- **AC-CORE-05:** 既存サービスの資格情報を共有せず、権限別の Connector 契約で統合する。
-
-各 AC は実装 Issue の対象と証拠・測定方法を決めたうえで固定する。ロードマップは全フェーズの一括実装権限を与えない。
+- **AC-MCP-01:** 未登録サーバは公開されない。登録は管理者の明示操作のみ。
+- **AC-MCP-02:** トークンなしは接続不可。トークンは失効でき、平文で残らない。
+- **AC-MCP-03:** 1つの上流障害が他のサーバに影響しない。
+- **AC-MCP-04:** `.env` / compose 編集で秘密値が平文で残らず、検証失敗時は適用されず、ロールバックできる。
+- **AC-MCP-05:** 「RITSU 経由でしかアクセスできない」と読める保証表現がない。
+- **AC-MCP-06:** Core 系部品の処分が完了し、残置は理由と範囲が文書化されている。
