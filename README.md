@@ -13,7 +13,7 @@ RITSU の責任は「MCP サーバを安全に統合して公開すること」�
 - compose / `.env` を管理 WebUI から安全装置付きで編集・アップデートする
 - サーバ定義の正本はホスト上のファイルであり、RITSU の DB に複製しない
 
-**RITSU は能動的に何かを開始しません。** 時間駆動・イベント駆動の自律実行は責任範囲外で、別プロジェクトに分離します（RITSU のクライアントの1つとして接続）。Job システムと Policy Gate は廃止します。旧設計（Core v0.1）は [docs/history/](docs/history/) に履歴として分離しています。Epic #1 は Epic #18 により supersede されます。
+**RITSU は能動的に何かを開始しません。** 時間駆動・イベント駆動の自律実行は責任範囲外で、別プロジェクトに分離します（RITSU のクライアントの1つとして接続）。Job システムと旧 Policy Gate（承認待ちを含む動的判定）は廃止します。ゲートウェイでのツール単位の allow / deny（未設定は拒否）は実装します。旧設計（Core v0.1）は [docs/history/](docs/history/) に履歴として分離しています。Epic #1 は Epic #18 により supersede されます。
 
 ## Not Supported
 

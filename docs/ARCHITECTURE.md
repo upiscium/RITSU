@@ -25,7 +25,7 @@ Clients (澪 / SUZKA / Opencode / Claude Code ...)
 
 1. **Registry / Catalog (#21):** 管理者の明示操作で登録。登録時に `initialize` / `tools/list` 等を MCP プロトコルで取得し一覧化。カタログは再構築可能なスナップショットで、定義の正本ではない。
 2. **Gateway (#22):** サーバ別エンドポイントでの公開。
-3. **Client accounts & tokens (#23):** トークン発行・失効。クライアントごとの静的な割当。**割当の具体形は未確定。**
+3. **Client accounts & tokens (#23):** トークン発行・失効。クライアント×サーバ×ツールの allow / deny 規則（強制は Gateway #22）。**規則の保存形式は未確定。**
 4. **Admin plane (#24):** WebUI。秘密値をマスクした差分表示、検証、旧版へのロールバック。
 5. **Deployment (#25):** 専用 VM、tailnet、受付と Host 許可、バックアップ。
 6. **Muse connector (#26):** `custom.ritsu` 単一コネクタへ並行移行。
