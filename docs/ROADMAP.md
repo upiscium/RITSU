@@ -7,8 +7,8 @@ Status: **Planning, not a release commitment** (revision `v1-2026-11-29`, Epic #
 
 ## Phase 0 — 改訂の確定
 
-- [ ] #19 設計文書の改訂（本文書群）
-- [ ] #20 Core 系部品の退役と、別プロジェクトへの移管パッケージ
+- [x] #19 設計文書の改訂（本文書群）
+- [x] #20 Core 系部品の退役と、別プロジェクトへの移管パッケージ
 
 ## Phase 1 — Gateway
 
