@@ -301,3 +301,35 @@ def test_stack_refresher_only_touches_servers_of_that_stack(tmp_path: Path) -> N
     out = make_stack_refresher(reg)("netbox")  # type: ignore[arg-type]
     assert reg.refreshed == ["a", "c"]
     assert out["a"] is None and isinstance(out["c"], RegistrationError)
+
+
+def test_a_container_that_crashes_right_after_start_is_not_reported_healthy(
+    env: Any,
+) -> None:
+    """Found on the acceptance VM: the first poll saw `running` with an empty Health
+    (no healthcheck state yet), the container exited a moment later, and the update was
+    reported successful."""
+    up, ops, _, events, _ = env
+    ops.new_health = ["healthy", "exited"]  # looks fine once, then the process dies
+    res = up.update("netbox", "admin")
+    assert res.status == ROLLED_BACK and res.reason == "unhealthy"
+    assert any(e["event"] == "update_rolled_back" for e in events)
+
+
+def test_success_needs_consecutive_good_polls_and_starting_resets_the_count(
+    env: Any,
+) -> None:
+    up, ops, _, _, _ = env
+    ops.new_health = ["healthy", "starting", "healthy", "healthy", "healthy"]
+    polls_before = sum(1 for c in ops.calls if c[0] == "ps")
+    assert up.update("netbox", "admin").status == OK
+    health_polls = (
+        sum(1 for c in ops.calls if c[0] == "ps") - polls_before - 1
+    )  # -1: image record
+    assert health_polls == 5  # the "starting" in the middle restarted the streak of 3
+
+
+def test_restarting_and_removing_states_are_failures_not_waiting(env: Any) -> None:
+    from src.admin.update import _BAD_STATES
+
+    assert {"exited", "dead", "restarting", "removing"} <= set(_BAD_STATES)

@@ -317,7 +317,11 @@ def test_acceptance_stack_passes_its_own_rules() -> None:
         )
     )
     assert parse_candidate("acceptance-mock", "mock", labels) is not None
-    assert "USER nobody" in (DEPLOY / "acceptance/mock-mcp/Dockerfile").read_text()
+    dockerfile = (DEPLOY / "acceptance/mock-mcp/Dockerfile").read_text()
+    # the stack files are 0640 (group-readable for the helper); COPY keeps that mode, so the
+    # non-root user in the image could not read the script (found on the acceptance VM)
+    assert "COPY --chmod=0644 server.py" in dockerfile
+    assert "USER nobody" in dockerfile
     env = (DEPLOY / "acceptance/mock-mcp/.env.example").read_text()
     assert (
         "API_TOKEN=" in env and "MOCK_HEALTH=ok" in env
