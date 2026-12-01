@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hmac
 import re
-from collections.abc import Callable
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -62,10 +64,21 @@ class AuthService:
         db_path: Path,
         now: Callable[[], str] = _now,
         oplog: Callable[[dict[str, Any]], None] | None = None,
+        read_only: bool = False,
     ) -> None:
-        self._store = Store(db_path)
+        self._store = Store(db_path, read_only)
         self._now = now
         self._oplog = oplog or (lambda event: None)
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        try:
+            with self._store.connect() as db:
+                yield db
+        except sqlite3.OperationalError as exc:
+            if "readonly" in str(exc).lower():
+                raise AuthError("auth database is read-only") from None
+            raise
 
     def _log(self, event: str, **fields: str) -> None:
         # Operation log: ids and codes only. Token values never reach here.
@@ -75,7 +88,7 @@ class AuthService:
     def create_client(self, client_id: str, display_name: str, kind: str) -> None:
         if not _CLIENT_RE.fullmatch(client_id):
             raise AuthError(f"invalid client_id: {client_id!r}")
-        with self._store.connect() as db:
+        with self._connect() as db:
             if db.execute(
                 "SELECT 1 FROM clients WHERE client_id=?", (client_id,)
             ).fetchone():
@@ -87,7 +100,7 @@ class AuthService:
         self._log("client_created", client_id=client_id)
 
     def set_enabled(self, client_id: str, enabled: bool) -> None:
-        with self._store.connect() as db:
+        with self._connect() as db:
             cur = db.execute(
                 "UPDATE clients SET enabled=? WHERE client_id=?",
                 (int(enabled), client_id),
@@ -99,7 +112,7 @@ class AuthService:
         )
 
     def list_clients(self) -> list[dict[str, Any]]:
-        with self._store.connect() as db:
+        with self._connect() as db:
             return [
                 dict(r) for r in db.execute("SELECT * FROM clients ORDER BY client_id")
             ]
@@ -117,7 +130,7 @@ class AuthService:
         self, client_id: str, expires_at: str | None = None
     ) -> tuple[str, str]:
         """Return (token_id, plaintext). The plaintext is not stored anywhere."""
-        with self._store.connect() as db:
+        with self._connect() as db:
             if not db.execute(
                 "SELECT 1 FROM clients WHERE client_id=?", (client_id,)
             ).fetchone():
@@ -136,7 +149,7 @@ class AuthService:
         return token_id, plaintext
 
     def revoke_token(self, token_id: str) -> None:
-        with self._store.connect() as db:
+        with self._connect() as db:
             row = db.execute(
                 "SELECT client_id FROM tokens WHERE token_id=?", (token_id,)
             ).fetchone()
@@ -149,7 +162,7 @@ class AuthService:
         self._log("token_revoked", client_id=row["client_id"], token_id=token_id)
 
     def revoke_all(self, client_id: str) -> None:
-        with self._store.connect() as db:
+        with self._connect() as db:
             db.execute(
                 "UPDATE tokens SET revoked_at=? WHERE client_id=? AND revoked_at IS NULL",
                 (self._now(), client_id),
@@ -163,12 +176,18 @@ class AuthService:
             return None
         token_id, secret = parsed
         presented = hash_secret(secret)
-        with self._store.connect() as db:
-            row = db.execute(
-                "SELECT t.client_id, t.secret_hash, t.expires_at, t.revoked_at, c.enabled "
-                "FROM tokens t JOIN clients c ON c.client_id = t.client_id WHERE t.token_id=?",
-                (token_id,),
-            ).fetchone()
+        try:
+            with self._connect() as db:
+                row = db.execute(
+                    "SELECT t.client_id, t.secret_hash, t.expires_at, t.revoked_at, c.enabled "
+                    "FROM tokens t JOIN clients c ON c.client_id = t.client_id "
+                    "WHERE t.token_id=?",
+                    (token_id,),
+                ).fetchone()
+        except sqlite3.Error:
+            # An unreadable store must never authenticate anyone (fail closed).
+            self._log("auth_db_error")
+            return None
         stored = row["secret_hash"] if row else hash_secret("")
         match = hmac.compare_digest(presented, stored)
         if row is None or not match:
@@ -189,7 +208,7 @@ class AuthService:
         for n in names:
             if n not in by_name:
                 raise AuthError(f"tool not in catalog: {n}")
-        with self._store.connect() as db:
+        with self._connect() as db:
             for n in names:
                 db.execute(
                     "INSERT INTO publications(server, tool, tool_hash, approved_at) "
@@ -201,14 +220,14 @@ class AuthService:
         return names
 
     def unpublish(self, server: str, tool: str) -> None:
-        with self._store.connect() as db:
+        with self._connect() as db:
             db.execute(
                 "DELETE FROM publications WHERE server=? AND tool=?", (server, tool)
             )
         self._log("tool_unpublished", server=server, tool=tool)
 
     def _published(self, server: str) -> dict[str, str]:
-        with self._store.connect() as db:
+        with self._connect() as db:
             rows = db.execute(
                 "SELECT tool, tool_hash FROM publications WHERE server=?", (server,)
             ).fetchall()
@@ -237,7 +256,7 @@ class AuthService:
                 )
             if tool not in {t.name for t in snapshot.tools}:
                 raise AuthError(f"tool not in catalog: {tool}")
-        with self._store.connect() as db:
+        with self._connect() as db:
             if not db.execute(
                 "SELECT 1 FROM clients WHERE client_id=?", (client_id,)
             ).fetchone():
@@ -251,14 +270,14 @@ class AuthService:
         )
 
     def remove_rule(self, rule_id: int) -> None:
-        with self._store.connect() as db:
+        with self._connect() as db:
             cur = db.execute("DELETE FROM rules WHERE id=?", (rule_id,))
             if cur.rowcount == 0:
                 raise AuthError(f"unknown rule: {rule_id}")
         self._log("rule_removed", rule_id=str(rule_id))
 
     def rules(self, client_id: str | None = None) -> list[Rule]:
-        with self._store.connect() as db:
+        with self._connect() as db:
             q = "SELECT * FROM rules"
             args: tuple[str, ...] = ()
             if client_id:
