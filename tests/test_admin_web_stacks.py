@@ -485,7 +485,15 @@ def test_failed_update_reports_rollback_without_leaking_secrets(env: Env) -> Non
 def test_oversized_forms_are_rejected(env: Env) -> None:
     c = env.client()
     huge = form_for(c, compose_text="x" * (600 * 1024))
-    assert c.req("POST", "/stacks/netbox/propose", huge)[0] == 400
+    before = env.read("netbox", "compose.yml")
+    try:
+        status = c.req("POST", "/stacks/netbox/propose", huge)[0]
+    except (BrokenPipeError, ConnectionResetError):
+        # The server refuses without reading the whole body (it does not drain
+        # unbounded input), so the client can be cut off while still sending.
+        status = 400
+    assert status == 400
+    assert env.read("netbox", "compose.yml") == before
 
 
 def test_wiring_builds_the_ui_only_when_configured(tmp_path: Path) -> None:

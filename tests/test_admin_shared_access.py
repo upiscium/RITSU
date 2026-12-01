@@ -255,3 +255,17 @@ socket_group = "{GROUP}"
     monkeypatch.setattr(HelperServer, "serve_forever", fake_serve)
     assert helper_main.main(["--config", str(cfg)]) == 0
     assert started == {"mode": 0o660, "gid": GID}
+
+
+def test_a_refused_peer_always_learns_why(helper_env: Any) -> None:
+    """The server reads the request before refusing, so a refused client is never cut off
+    mid-send (which used to surface intermittently as "helper unavailable")."""
+    dc, tmp = helper_env
+    srv = serve(dc, tmp / "refused.sock", allowed_uid=os.getuid() + 1)
+    try:
+        for _ in range(60):
+            with pytest.raises(ComposeError, match="peer not allowed"):
+                HelperClient(tmp / "refused.sock", timeout=5).ps("netbox")
+    finally:
+        srv.shutdown()
+        srv.server_close()
