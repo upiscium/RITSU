@@ -31,6 +31,9 @@ from src.admin.web.config import WebConfig
 from src.admin.web.server import COOKIE, AdminWeb
 
 PASSWORD = "pw-" + secrets.token_hex(8)
+LONG_PW = "pw-" + secrets.token_hex(8)  # generated at runtime, not a real secret
+WRONG_PW = "pw-" + secrets.token_hex(8)
+OTHER_PW = "pw-" + secrets.token_hex(8)
 HOST = "admin.test"
 
 
@@ -225,7 +228,7 @@ def test_throttling_blocks_even_the_right_password_then_recovers(make: Any) -> N
     env = make(max_failures=3, failure_window=60)
     c = env.client()
     for _ in range(3):
-        assert c.login("admin", "wrong-password-x")[0] == 401
+        assert c.login("admin", WRONG_PW)[0] == 401
     status, headers, _ = c.login("admin", PASSWORD)
     assert status == 429 and int(headers["retry-after"]) > 0
     assert any(e["event"] == "login_throttled" for e in env.events)
@@ -375,12 +378,10 @@ def test_multiple_bind_addresses_serve_the_same_app(make: Any) -> None:
 
 
 def test_password_hashing_and_credential_file_rules(tmp_path: Path) -> None:
-    h = hash_password("a-long-enough-password", n=16)
-    assert h.startswith("scrypt$16$") and "a-long-enough-password" not in h
-    assert verify_hash(h, "a-long-enough-password") and not verify_hash(
-        h, "other-password-xx"
-    )
-    assert hash_password("a-long-enough-password", n=16) != h  # salted
+    h = hash_password(LONG_PW, n=16)
+    assert h.startswith("scrypt$16$") and LONG_PW not in h
+    assert verify_hash(h, LONG_PW) and not verify_hash(h, OTHER_PW)
+    assert hash_password(LONG_PW, n=16) != h  # salted
     for bad in (
         "",
         "scrypt$1$8$1$00$00",
@@ -393,15 +394,13 @@ def test_password_hashing_and_credential_file_rules(tmp_path: Path) -> None:
     store = CredentialStore(path, 16)
     with pytest.raises(CredentialError):
         store.set_password("admin", "short")
-    store.set_password("admin", "a-long-enough-password")
+    store.set_password("admin", LONG_PW)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert "a-long-enough-password" not in path.read_text()
-    assert store.verify("admin", "a-long-enough-password") and not store.verify(
-        "nobody", "x"
-    )
+    assert LONG_PW not in path.read_text()
+    assert store.verify("admin", LONG_PW) and not store.verify("nobody", "x")
     path.chmod(0o644)
     with pytest.raises(CredentialError):
-        store.verify("admin", "a-long-enough-password")
+        store.verify("admin", LONG_PW)
 
 
 def test_audit_log_whitelist_permissions_and_retention(tmp_path: Path) -> None:
@@ -435,10 +434,8 @@ audit_dir = "{tmp_path / "audit"}"
 scrypt_n = 16
 """
     )
-    monkeypatch.setattr("sys.stdin", io.StringIO("a-long-enough-password\n"))
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{LONG_PW}\n"))
     assert web_main.main(["--config", str(cfg), "set-password", "admin"]) == 0
-    assert CredentialStore(tmp_path / "creds.json", 16).verify(
-        "admin", "a-long-enough-password"
-    )
+    assert CredentialStore(tmp_path / "creds.json", 16).verify("admin", LONG_PW)
     monkeypatch.setattr("sys.stdin", io.StringIO("short\n"))
     assert web_main.main(["--config", str(cfg), "set-password", "admin"]) == 1
