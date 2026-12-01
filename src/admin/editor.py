@@ -18,6 +18,7 @@ from typing import Any, Protocol
 
 from . import envfile
 from .locks import StackBusy, stack_lock  # noqa: F401  (StackBusy is re-exported)
+from .perms import SharedAccess, file_perms, prepare_dir
 from .policy import validate_compose
 from .stacks import ManagedStacks
 from .versions import VersionStore
@@ -80,9 +81,11 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _atomic_write(path: Path, text: str, mode: int) -> None:
+def _atomic_write(path: Path, text: str, mode: int, gid: int | None = None) -> None:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
     try:
+        if gid is not None:
+            os.fchown(fd, -1, gid)
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
@@ -100,11 +103,13 @@ class StackEditor:
         runner: ComposeRunner,
         audit: Callable[[dict[str, Any]], None] | None = None,
         keep_versions: int = 10,
+        shared: SharedAccess | None = None,
     ) -> None:
         self._stacks = stacks
         self._runner = runner
         self._audit = audit or (lambda event: None)
         self._keep = keep_versions
+        self._shared = shared
 
     # -- helpers --------------------------------------------------------
     def _log(self, **fields: Any) -> None:
@@ -175,12 +180,15 @@ class StackEditor:
     ) -> list[str]:
         secrets = envfile.secret_values(lines)
         cand = d / ".ritsu" / "candidate"
-        cand.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(d / ".ritsu", 0o700)
+        prepare_dir(d / ".ritsu", self._shared)
+        prepare_dir(cand, self._shared)
         cp, ep = cand / self._compose_path(d).name, cand / ".env"
+        mode, gid = file_perms(
+            self._shared, 0o600
+        )  # the helper must read the candidate
         try:
-            _atomic_write(cp, compose_text, 0o600)
-            _atomic_write(ep, env_text, 0o600)
+            _atomic_write(cp, compose_text, mode, gid)
+            _atomic_write(ep, env_text, mode, gid)
             try:
                 config = self._runner.config(d, cp, ep, interpolate=True)
             except ComposeError as exc:
@@ -209,14 +217,14 @@ class StackEditor:
                 raise StaleProposal(proposal.stack)
             vid = VersionStore(d, self._keep).save(cur_compose, cur_env)
             cp, ep = self._compose_path(d), d / ".env"
+            c_mode, gid = file_perms(self._shared, 0o644 if cp.exists() else 0o600)
+            e_mode, _ = file_perms(self._shared, 0o600)
             try:
-                _atomic_write(
-                    cp, proposal.compose_text, 0o644 if cp.exists() else 0o600
-                )
-                _atomic_write(ep, proposal.env_text, 0o600)
+                _atomic_write(cp, proposal.compose_text, c_mode, gid)
+                _atomic_write(ep, proposal.env_text, e_mode, gid)
             except BaseException:
-                _atomic_write(cp, cur_compose, 0o644)
-                _atomic_write(ep, cur_env, 0o600)
+                _atomic_write(cp, cur_compose, c_mode, gid)
+                _atomic_write(ep, cur_env, e_mode, gid)
                 raise
         self._log(
             event="stack_edit_applied",
