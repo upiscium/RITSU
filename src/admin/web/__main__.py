@@ -9,10 +9,12 @@ import threading
 from pathlib import Path
 
 from src.admin.audit import AuditLog
+from src.admin.stacks import ManagedStacks
 
 from .auth import CredentialError, CredentialStore
 from .config import load_config
 from .server import AdminWeb
+from .wiring import build_stacks_ui
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,7 +39,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         return 0
-    web = AdminWeb(cfg, creds, AuditLog(cfg.audit_dir), list)
+    audit = AuditLog(cfg.audit_dir)
+    stacks = (
+        ManagedStacks(cfg.stacks_root, cfg.managed_stacks) if cfg.stacks_root else None
+    )
+    web = AdminWeb(
+        cfg,
+        creds,
+        audit,
+        stacks=stacks.list if stacks else list,
+        ui=build_stacks_ui(cfg, audit),
+    )
     servers = web.make_servers()
     for srv in servers[1:]:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
