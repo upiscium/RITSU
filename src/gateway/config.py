@@ -21,6 +21,10 @@ class GatewayConfig:
     connect_timeout: float = 5.0
     read_timeout: float = 30.0
     upstream_limit: int = 16
+    # Optional status file for the admin plane (written by the gateway, read by the admin).
+    status_file: Path | None = None
+    status_interval: float = 5.0
+    status_group: str | None = None
     max_body: int = 1024 * 1024
     extra: dict[str, str] = field(default_factory=dict)
 
@@ -39,5 +43,8 @@ def load_config(path: Path) -> GatewayConfig:
         connect_timeout=float(data.get("connect_timeout", 5.0)),
         read_timeout=float(data.get("read_timeout", 30.0)),
         upstream_limit=int(data.get("upstream_limit", 16)),
+        status_file=Path(data["status_file"]) if data.get("status_file") else None,
+        status_interval=float(data.get("status_interval", 5.0)),
+        status_group=data.get("status_group"),
         max_body=int(data.get("max_body", 1024 * 1024)),
     )
