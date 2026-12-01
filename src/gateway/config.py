@@ -23,6 +23,11 @@ class GatewayConfig:
     connect_timeout: float = 5.0
     read_timeout: float = 30.0
     upstream_limit: int = 16
+    # Sessions expire when idle and the table is bounded (a client that opens a session per
+    # call and never sends DELETE cannot grow the gateway without limit).
+    session_idle: float = 1800.0
+    session_max: int = 10_000
+    session_max_per_client: int = 1_000
     # Optional status file for the admin plane (written by the gateway, read by the admin).
     status_file: Path | None = None
     status_interval: float = 5.0
@@ -49,6 +54,9 @@ def load_config(path: Path) -> GatewayConfig:
         connect_timeout=float(data.get("connect_timeout", 5.0)),
         read_timeout=float(data.get("read_timeout", 30.0)),
         upstream_limit=int(data.get("upstream_limit", 16)),
+        session_idle=float(data.get("session_idle", 1800)),
+        session_max=int(data.get("session_max", 10_000)),
+        session_max_per_client=int(data.get("session_max_per_client", 1_000)),
         status_file=Path(data["status_file"]) if data.get("status_file") else None,
         status_interval=float(data.get("status_interval", 5.0)),
         status_group=data.get("status_group"),

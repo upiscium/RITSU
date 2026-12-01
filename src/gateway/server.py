@@ -102,7 +102,9 @@ class Gateway:
             config.access_log_dir, config.retention_days
         )
         self.upstreams = Upstreams(config.upstream_limit)
-        self.sessions = SessionTable()
+        self.sessions = SessionTable(
+            config.session_idle, config.session_max, config.session_max_per_client
+        )
 
     def log(self, ctx: Ctx, outcome: str, phase: str = "final") -> None:
         rec: dict[str, Any] = {
