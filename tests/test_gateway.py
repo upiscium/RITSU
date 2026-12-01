@@ -567,3 +567,35 @@ def test_old_format_catalog_without_new_fields_still_loads(env: Env) -> None:
         t.pop("output_schema", None)
     loaded = CatalogSnapshot.from_dict(d)
     assert all(t.title is None and t.output_schema is None for t in loaded.tools)
+
+
+def test_public_endpoint_follows_the_declared_label_not_the_upstream_path(
+    env: Env,
+) -> None:
+    from src.mcp_catalog.labels import Candidate
+
+    reg_snap = env.reg.register(
+        Candidate("x", "x", "declared", "public-api", env.ups["obsidian"].url)
+    )
+    assert reg_snap.endpoint == "public-api"
+    env.auth.approve_tools(reg_snap)
+    env.auth.add_rule("muse", "declared", "*", "allow")
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    assert env.call("/declared/public-api", msg)[0] == 200  # the declared endpoint
+    assert (
+        env.call("/declared/mcp", msg)[0] == 404
+    )  # the upstream's own path is not exposed
+
+
+def test_endpoint_is_not_part_of_the_content_hash_and_old_catalogs_still_load(
+    env: Env,
+) -> None:
+    from src.mcp_catalog.snapshot import CatalogSnapshot
+
+    snap = env.reg.get("netbox")
+    assert snap is not None and snap.endpoint == "mcp"
+    d = snap.to_dict()
+    other = CatalogSnapshot.from_dict({**d, "endpoint": "something-else"})
+    assert other.hash == snap.hash  # a declaration, not server-reported content
+    del d["endpoint"]
+    assert CatalogSnapshot.from_dict(d).endpoint is None

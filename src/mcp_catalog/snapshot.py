@@ -123,9 +123,12 @@ class CatalogSnapshot:
     resources: tuple[dict[str, Any], ...]
     prompts: tuple[dict[str, Any], ...]
     hash: str
+    # Declared public endpoint (from the compose label) at fetch time. A declaration,
+    # not something the server reported, so it is excluded from the content hash.
+    endpoint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "server": self.server,
             "fetched_at": self.fetched_at,
             "source": self.source,
@@ -137,6 +140,9 @@ class CatalogSnapshot:
             "prompts": list(self.prompts),
             "hash": self.hash,
         }
+        if self.endpoint is not None:
+            d["endpoint"] = self.endpoint
+        return d
 
     @staticmethod
     def from_dict(d: dict[str, Any]) -> CatalogSnapshot:
@@ -164,11 +170,16 @@ class CatalogSnapshot:
             tuple(d["resources"]),
             tuple(d["prompts"]),
             d["hash"],
+            d.get("endpoint"),
         )
 
 
 def build_snapshot(
-    server: str, source: str, fetched_at: str, raw: RawCatalog
+    server: str,
+    source: str,
+    fetched_at: str,
+    raw: RawCatalog,
+    endpoint: str | None = None,
 ) -> CatalogSnapshot:
     tools = tuple(sorted((_tool(t) for t in raw.tools), key=lambda t: t.name))
     resources = tuple(
@@ -197,6 +208,7 @@ def build_snapshot(
         resources,
         prompts,
         digest,
+        endpoint,
     )
 
 
