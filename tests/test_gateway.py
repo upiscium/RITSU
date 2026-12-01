@@ -688,3 +688,57 @@ trusted_proxies = ["127.0.0.1"]
         "192.168.0.0/16",
     ]
     assert [str(n) for n in loaded.trusted_proxies] == ["127.0.0.1/32"]
+
+
+def test_an_evicted_session_answers_404_and_a_fresh_initialize_recovers(
+    env: Env,
+) -> None:
+    from src.gateway.sessions import SessionTable
+
+    env.gw.sessions = SessionTable(idle=1800, max_sessions=100, max_per_client=2)
+    first = env.session("/netbox/mcp")
+    second = env.session("/netbox/mcp")
+    third = env.session(
+        "/netbox/mcp"
+    )  # the client opened a third session without a DELETE
+    listing = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+    assert env.call("/netbox/mcp", listing, sid=first)[0] == 404  # dropped to make room
+    assert env.call("/netbox/mcp", listing, sid=second)[0] == 200
+    assert env.call("/netbox/mcp", listing, sid=third)[0] == 200
+    recovered = env.session("/netbox/mcp")  # what a connector does after a 404
+    assert env.call("/netbox/mcp", listing, sid=recovered)[0] == 200
+    assert len(env.gw.sessions) == 2
+
+
+def test_session_limits_are_configurable(tmp_path: Path) -> None:
+    from src.gateway.config import load_config
+
+    cfg = tmp_path / "gw.toml"
+    base = f"""[gateway]
+allowed_hosts = ["gw.test"]
+state_dir = "{tmp_path}"
+auth_db = "{tmp_path / "a.db"}"
+access_log_dir = "{tmp_path / "log"}"
+"""
+    default = load_config(_write(cfg, base))
+    assert (
+        default.session_idle,
+        default.session_max,
+        default.session_max_per_client,
+    ) == (1800.0, 10000, 1000)
+    tuned = load_config(
+        _write(
+            cfg,
+            base + "session_idle = 60\nsession_max = 50\nsession_max_per_client = 5\n",
+        )
+    )
+    assert (tuned.session_idle, tuned.session_max, tuned.session_max_per_client) == (
+        60.0,
+        50,
+        5,
+    )
+
+
+def _write(path: Path, text: str) -> Path:
+    path.write_text(text)
+    return path
