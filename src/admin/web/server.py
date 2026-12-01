@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hmac
 import html
-import ipaddress
 import secrets
 import time
 from collections.abc import Callable
@@ -20,6 +19,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from src.admin.audit import AuditError
+from src.netutil import effective_client
 
 from .auth import CredentialStore, SessionStore, Throttle
 from .config import Address, Network, WebConfig
@@ -145,17 +145,12 @@ class AdminWeb:
             def _peer(self) -> tuple[Address, bool]:
                 """(effective client address, arrived over HTTPS). Forwarding headers
                 are honoured only from trusted proxies."""
-                cfg = app.config
-                peer = ipaddress.ip_address(self.client_address[0])
-                if not _in(peer, cfg.trusted_proxies):
-                    return peer, False
-                https = self.headers.get("X-Forwarded-Proto", "").lower() == "https"
-                xff = self.headers.get("X-Forwarded-For", "")
-                last = xff.split(",")[-1].strip() if xff else ""
-                try:
-                    return ipaddress.ip_address(last or str(peer)), https
-                except ValueError:
-                    return peer, https
+                return effective_client(
+                    self.client_address[0],
+                    self.headers.get("X-Forwarded-For", ""),
+                    self.headers.get("X-Forwarded-Proto", ""),
+                    app.config.trusted_proxies,
+                )
 
             def _gate(self) -> tuple[str, bool] | None:
                 cfg = app.config

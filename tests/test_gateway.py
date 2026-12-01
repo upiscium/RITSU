@@ -599,3 +599,92 @@ def test_endpoint_is_not_part_of_the_content_hash_and_old_catalogs_still_load(
     assert other.hash == snap.hash  # a declaration, not server-reported content
     del d["endpoint"]
     assert CatalogSnapshot.from_dict(d).endpoint is None
+
+
+def _restrict(env: Env, **overrides: Any) -> None:
+    import dataclasses
+
+    from src.netutil import parse_networks
+
+    parsed: dict[str, Any] = {k: parse_networks(v) for k, v in overrides.items()}
+    env.gw.config = dataclasses.replace(env.gw.config, **parsed)
+
+
+def test_lan_requires_https_so_bearer_tokens_never_cross_it_in_clear_text(
+    env: Env,
+) -> None:
+    _restrict(
+        env, https_required_cidrs=["10.12.0.0/16"], trusted_proxies=["127.0.0.1/32"]
+    )
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    lan = {"X-Forwarded-For": "10.12.5.5"}
+    before = env.ups["netbox"].hits
+    # LAN over plain HTTP (or with no proto header): refused before authentication
+    assert (
+        env.call("/netbox/mcp", msg, headers={**lan, "X-Forwarded-Proto": "http"})[0]
+        == 403
+    )
+    assert env.call("/netbox/mcp", msg, headers=lan)[0] == 403
+    assert (
+        env.call("/netbox/mcp", msg, token=None, headers=lan)[0] == 403
+    )  # even unauthenticated
+    assert env.call("/healthz", verb="GET", token=None, headers=lan)[0] == 403
+    assert env.ups["netbox"].hits == before  # nothing reached the upstream
+    # LAN over HTTPS (terminated by the trusted proxy) works
+    https = {**lan, "X-Forwarded-Proto": "https"}
+    assert env.call("/netbox/mcp", msg, headers=https)[0] == 200
+    # a tailnet-style source (outside the HTTPS-required range) may use plain HTTP
+    assert env.call("/netbox/mcp", msg)[0] == 200
+    assert (
+        env.call("/netbox/mcp", msg, headers={"X-Forwarded-For": "100.64.0.9"})[0]
+        == 200
+    )
+    recs = env.wait_records(lambda r: any(x["outcome"] == "https_required" for x in r))
+    denied = [r for r in recs if r["outcome"] == "https_required"]
+    assert denied and all(r["http_status"] == 403 for r in denied)
+    assert not any(
+        "token_id" in r for r in denied
+    )  # refused before the token was looked at
+
+
+def test_forwarding_headers_are_ignored_unless_they_come_from_a_trusted_proxy(
+    env: Env,
+) -> None:
+    # nobody is trusted: a forged "https" header must not satisfy the rule
+    _restrict(env, https_required_cidrs=["127.0.0.0/8"], trusted_proxies=[])
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    forged = {"X-Forwarded-For": "100.64.0.9", "X-Forwarded-Proto": "https"}
+    assert env.call("/netbox/mcp", msg, headers=forged)[0] == 403
+    # once the connecting address is a trusted proxy, its headers are believed
+    _restrict(
+        env, https_required_cidrs=["127.0.0.0/8"], trusted_proxies=["127.0.0.1/32"]
+    )
+    assert env.call("/netbox/mcp", msg, headers=forged)[0] == 200
+
+
+def test_https_rule_is_off_by_default_and_configurable(
+    env: Env, tmp_path: Path
+) -> None:
+    from src.gateway.config import load_config
+
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    assert (
+        env.call("/netbox/mcp", msg, headers={"X-Forwarded-For": "10.12.5.5"})[0] == 200
+    )
+    cfg = tmp_path / "gw.toml"
+    cfg.write_text(
+        f"""[gateway]
+allowed_hosts = ["gw.test"]
+state_dir = "{tmp_path}"
+auth_db = "{tmp_path / "a.db"}"
+access_log_dir = "{tmp_path / "log"}"
+https_required_cidrs = ["10.12.0.0/16", "192.168.0.0/16"]
+trusted_proxies = ["127.0.0.1"]
+"""
+    )
+    loaded = load_config(cfg)
+    assert [str(n) for n in loaded.https_required_cidrs] == [
+        "10.12.0.0/16",
+        "192.168.0.0/16",
+    ]
+    assert [str(n) for n in loaded.trusted_proxies] == ["127.0.0.1/32"]
