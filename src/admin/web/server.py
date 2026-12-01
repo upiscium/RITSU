@@ -1,0 +1,321 @@
+"""Admin web server: network gate -> Host -> HTTPS rule -> session -> CSRF.
+
+Server-rendered HTML, no JavaScript. Screens are added in the next PR; this one
+provides authentication, sessions, CSRF protection, throttling and the network
+rules (multiple bind addresses, source allow-list, HTTPS required for ranges such
+as the LAN).
+"""
+
+from __future__ import annotations
+
+import hmac
+import html
+import ipaddress
+import secrets
+import time
+from collections.abc import Callable
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from src.admin.audit import AuditError
+
+from .auth import CredentialStore, SessionStore, Throttle
+from .config import Address, Network, WebConfig
+
+COOKIE = "ritsu_admin_session"
+LOGIN_CSRF_COOKIE = "ritsu_admin_login"
+MAX_FORM = 4096
+SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+}
+
+
+def _in(addr: Address, nets: tuple[Network, ...]) -> bool:
+    return any(addr in n for n in nets)
+
+
+def _page(title: str, body: str) -> bytes:
+    return (
+        "<!doctype html><html><head><meta charset=utf-8>"
+        f"<title>{html.escape(title)}</title></head><body>{body}</body></html>"
+    ).encode()
+
+
+class AdminWeb:
+    def __init__(
+        self,
+        config: WebConfig,
+        creds: CredentialStore,
+        audit: Callable[[dict[str, Any]], None],
+        stacks: Callable[[], list[str]] = list,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.config = config
+        self.creds = creds
+        self.audit = audit
+        self.stacks = stacks
+        self.sessions = SessionStore(
+            clock, config.session_idle, config.session_absolute
+        )
+        self.throttle = Throttle(clock, config.max_failures, config.failure_window)
+
+    def make_servers(self) -> list[ThreadingHTTPServer]:
+        servers = []
+        for host, port in self.config.binds:
+            srv = ThreadingHTTPServer((host, port), self._handler())
+            srv.daemon_threads = True
+            servers.append(srv)
+        return servers
+
+    def _handler(self) -> type[BaseHTTPRequestHandler]:
+        app = self
+
+        class Handler(BaseHTTPRequestHandler):
+            server_version = "ritsu-admin"
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            # ---- response helpers ---------------------------------------
+            def _send(
+                self,
+                status: int,
+                body: bytes = b"",
+                headers: dict[str, str] | None = None,
+                cookies: list[str] | None = None,
+            ) -> None:
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                if body:
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                for k, v in {**SECURITY_HEADERS, **(headers or {})}.items():
+                    self.send_header(k, v)
+                for c in cookies or []:
+                    self.send_header("Set-Cookie", c)
+                self.end_headers()
+                if body and self.command != "HEAD":
+                    self.wfile.write(body)
+
+            def _redirect(self, where: str, cookies: list[str] | None = None) -> None:
+                self._send(303, headers={"Location": where}, cookies=cookies)
+
+            def _cookie(self, name: str) -> str:
+                jar: SimpleCookie = SimpleCookie()
+                try:
+                    jar.load(self.headers.get("Cookie", ""))
+                except Exception:  # noqa: BLE001  malformed cookie header = no cookie
+                    return ""
+                return jar[name].value if name in jar else ""
+
+            def _set_cookie(
+                self, name: str, value: str, secure: bool, max_age: int
+            ) -> str:
+                attrs = f"{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+                return attrs + ("; Secure" if secure else "")
+
+            def _form(self) -> dict[str, str] | None:
+                try:
+                    n = int(self.headers.get("Content-Length", ""))
+                except ValueError:
+                    return None
+                if not 0 <= n <= MAX_FORM:
+                    return None
+                data = parse_qs(
+                    self.rfile.read(n).decode("utf-8", "replace"), max_num_fields=10
+                )
+                return {k: v[0] for k, v in data.items()}
+
+            def _audit(self, **fields: Any) -> bool:
+                try:
+                    app.audit(fields)
+                    return True
+                except AuditError:
+                    return False
+
+            # ---- network gate -------------------------------------------
+            def _peer(self) -> tuple[Address, bool]:
+                """(effective client address, arrived over HTTPS). Forwarding headers
+                are honoured only from trusted proxies."""
+                cfg = app.config
+                peer = ipaddress.ip_address(self.client_address[0])
+                if not _in(peer, cfg.trusted_proxies):
+                    return peer, False
+                https = self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+                xff = self.headers.get("X-Forwarded-For", "")
+                last = xff.split(",")[-1].strip() if xff else ""
+                try:
+                    return ipaddress.ip_address(last or str(peer)), https
+                except ValueError:
+                    return peer, https
+
+            def _gate(self) -> tuple[str, bool] | None:
+                cfg = app.config
+                ip, https = self._peer()
+                if not _in(ip, cfg.allowed_cidrs):
+                    self._send(403, _page("Forbidden", "<p>forbidden</p>"))
+                    self._audit(
+                        event="request_denied", reason="source", source_ip=str(ip)
+                    )
+                    return None
+                host = (self.headers.get("Host") or "").lower()
+                if (
+                    host not in cfg.allowed_hosts
+                    and host.rsplit(":", 1)[0] not in cfg.allowed_hosts
+                ):
+                    self._send(421)
+                    self._audit(
+                        event="request_denied", reason="host", source_ip=str(ip)
+                    )
+                    return None
+                if _in(ip, cfg.https_required_cidrs) and not https:
+                    self._send(403, _page("HTTPS required", "<p>HTTPS is required</p>"))
+                    self._audit(
+                        event="request_denied",
+                        reason="https_required",
+                        source_ip=str(ip),
+                    )
+                    return None
+                return str(ip), https
+
+            # ---- routing ------------------------------------------------
+            def do_GET(self) -> None:
+                self._handle()
+
+            def do_POST(self) -> None:
+                self._handle()
+
+            do_HEAD = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_GET
+
+            def _handle(self) -> None:
+                try:
+                    gate = self._gate()
+                    if gate is None:
+                        return
+                    self._dispatch(*gate)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except Exception:  # noqa: BLE001  last resort: never leak internals
+                    self._send(500, _page("Error", "<p>internal error</p>"))
+
+            def _session(self, ip: str) -> tuple[str, Any] | None:
+                sid = self._cookie(COOKIE)
+                s = app.sessions.get(sid, ip) if sid else None
+                return (sid, s) if s is not None else None
+
+            def _dispatch(self, ip: str, https: bool) -> None:
+                path = urlsplit(self.path).path
+                if self.command not in ("GET", "POST"):
+                    return self._send(405, headers={"Allow": "GET, POST"})
+                if path == "/healthz" and self.command == "GET":
+                    return self._send(200, _page("ok", "<p>ok</p>"))
+                if path == "/login":
+                    return (
+                        self._login_form(ip, https)
+                        if self.command == "GET"
+                        else self._login(ip, https)
+                    )
+                if path == "/logout" and self.command == "POST":
+                    return self._logout(ip, https)
+                if path == "/" and self.command == "GET":
+                    return self._index(ip)
+                self._send(404, _page("Not found", "<p>not found</p>"))
+
+            # ---- pages --------------------------------------------------
+            def _login_form(self, ip: str, https: bool) -> None:
+                token = secrets.token_urlsafe(24)
+                body = (
+                    "<h1>ritsu admin</h1><form method=post action=/login>"
+                    f"<input type=hidden name=csrf value='{token}'>"
+                    "<label>User <input name=user autocomplete=username></label><br>"
+                    "<label>Password <input type=password name=password "
+                    "autocomplete=current-password></label><br>"
+                    "<button>Sign in</button></form>"
+                )
+                self._send(
+                    200,
+                    _page("Sign in", body),
+                    cookies=[self._set_cookie(LOGIN_CSRF_COOKIE, token, https, 600)],
+                )
+
+            def _login(self, ip: str, https: bool) -> None:
+                form = self._form()
+                token = self._cookie(LOGIN_CSRF_COOKIE)
+                if (
+                    form is None
+                    or not token
+                    or not hmac.compare_digest(form.get("csrf", ""), token)
+                ):
+                    return self._send(400, _page("Bad request", "<p>invalid form</p>"))
+                user, password = form.get("user", ""), form.get("password", "")
+                keys = [Throttle.key("ip", ip), Throttle.key("user", user.lower())]
+                wait = app.throttle.retry_after(keys)
+                if wait:
+                    self._audit(event="login_throttled", source_ip=ip)
+                    return self._send(
+                        429,
+                        _page("Too many attempts", "<p>try again later</p>"),
+                        headers={"Retry-After": str(wait)},
+                    )
+                if not app.creds.verify(user, password):
+                    app.throttle.failure(keys)
+                    self._audit(
+                        event="login_failure", source_ip=ip
+                    )  # no attempted user name
+                    return self._send(
+                        401, _page("Sign in failed", "<p>invalid credentials</p>")
+                    )
+                if not self._audit(event="login_success", user=user, source_ip=ip):
+                    return self._send(
+                        503, _page("Unavailable", "<p>audit log unavailable</p>")
+                    )
+                app.throttle.success(keys)
+                sid, _ = app.sessions.create(user, ip)
+                self._redirect(
+                    "/",
+                    [
+                        self._set_cookie(
+                            COOKIE, sid, https, int(app.config.session_absolute)
+                        ),
+                        self._set_cookie(LOGIN_CSRF_COOKIE, "", https, 0),
+                    ],
+                )
+
+            def _logout(self, ip: str, https: bool) -> None:
+                found = self._session(ip)
+                form = self._form()
+                if found is None or form is None:
+                    return self._redirect("/login")
+                sid, s = found
+                if not hmac.compare_digest(form.get("csrf", ""), s.csrf):
+                    return self._send(
+                        403, _page("Forbidden", "<p>invalid CSRF token</p>")
+                    )
+                app.sessions.delete(sid)
+                self._audit(event="logout", user=s.user, source_ip=ip)
+                self._redirect("/login", [self._set_cookie(COOKIE, "", https, 0)])
+
+            def _index(self, ip: str) -> None:
+                found = self._session(ip)
+                if found is None:
+                    return self._redirect("/login")
+                _, s = found
+                stacks = "".join(f"<li>{html.escape(n)}</li>" for n in app.stacks())
+                body = (
+                    f"<h1>ritsu admin</h1><p>signed in as {html.escape(s.user)}</p>"
+                    f"<h2>Managed stacks</h2><ul>{stacks}</ul>"
+                    "<form method=post action=/logout>"
+                    f"<input type=hidden name=csrf value='{html.escape(s.csrf)}'>"
+                    "<button>Sign out</button></form>"
+                )
+                self._send(200, _page("ritsu admin", body))
+
+        return Handler
