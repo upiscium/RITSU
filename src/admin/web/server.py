@@ -22,6 +22,7 @@ from src.admin.audit import AuditError
 from src.netutil import effective_client
 
 from .auth import CredentialStore, SessionStore, Throttle
+from .catalog_ui import CatalogUI
 from .config import Address, Network, WebConfig
 from .stacks_ui import StacksUI
 
@@ -60,8 +61,10 @@ class AdminWeb:
         stacks: Callable[[], list[str]] = list,
         clock: Callable[[], float] = time.time,
         ui: StacksUI | None = None,
+        catalog_ui: CatalogUI | None = None,
     ) -> None:
         self.ui = ui
+        self.catalog_ui = catalog_ui
         self.config = config
         self.creds = creds
         self.audit = audit
@@ -230,6 +233,10 @@ class AdminWeb:
                     return self._index(ip)
                 if path == "/stacks" or path.startswith("/stacks/"):
                     return self._stacks_ui(path, ip)
+                if path in ("/catalog", "/clients", "/status") or path.startswith(
+                    ("/catalog/", "/clients/")
+                ):
+                    return self._stacks_ui(path, ip)
                 self._send(404, _page("Not found", "<p>not found</p>"))
 
             # ---- pages --------------------------------------------------
@@ -310,12 +317,14 @@ class AdminWeb:
                 found = self._session(ip)
                 if found is None:
                     return self._redirect("/login")
-                if app.ui is None:
+                is_stacks = path == "/stacks" or path.startswith("/stacks/")
+                ui: Any = app.ui if is_stacks else app.catalog_ui
+                if ui is None:
                     return self._send(404, _page("Not found", "<p>not found</p>"))
                 _, s = found
                 form: dict[str, str] = {}
                 if self.command == "POST":
-                    parsed = self._form(app.ui.max_form_bytes, 400)
+                    parsed = self._form(ui.max_form_bytes, 400)
                     if parsed is None:
                         return self._send(
                             400, _page("Bad request", "<p>invalid form</p>")
@@ -328,7 +337,7 @@ class AdminWeb:
                 query = {
                     k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()
                 }
-                res = app.ui.handle(self.command, path, query, form, s.user, s.csrf)
+                res = ui.handle(self.command, path, query, form, s.user, s.csrf)
                 body = _page("ritsu admin", res.body) if res.body else b""
                 self._send(res.status, body, res.headers)
 
@@ -337,6 +346,12 @@ class AdminWeb:
                 if found is None:
                     return self._redirect("/login")
                 _, s = found
+                nav = (
+                    "<p><a href='/catalog'>catalog</a> | <a href='/clients'>clients</a> | "
+                    "<a href='/status'>gateway status</a></p>"
+                    if app.catalog_ui is not None
+                    else ""
+                )
                 stacks = "".join(
                     f"<li><a href='/stacks/{html.escape(n)}'>{html.escape(n)}</a></li>"
                     for n in app.stacks()
@@ -344,6 +359,7 @@ class AdminWeb:
                 body = (
                     f"<h1>ritsu admin</h1><p>signed in as {html.escape(s.user)}</p>"
                     f"<h2>Managed stacks</h2><ul>{stacks}</ul>"
+                    f"{nav}"
                     "<form method=post action=/logout>"
                     f"<input type=hidden name=csrf value='{html.escape(s.csrf)}'>"
                     "<button>Sign out</button></form>"

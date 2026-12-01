@@ -14,7 +14,7 @@ from src.admin.stacks import ManagedStacks
 from .auth import CredentialError, CredentialStore
 from .config import load_config
 from .server import AdminWeb
-from .wiring import build_stacks_ui
+from .wiring import build_catalog_ui, build_stacks_ui
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,6 +49,7 @@ def main(argv: list[str] | None = None) -> int:
         audit,
         stacks=stacks.list if stacks else list,
         ui=build_stacks_ui(cfg, audit),
+        catalog_ui=build_catalog_ui(cfg, audit),
     )
     servers = web.make_servers()
     for srv in servers[1:]:

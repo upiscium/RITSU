@@ -117,6 +117,18 @@ class AuthService:
                 dict(r) for r in db.execute("SELECT * FROM clients ORDER BY client_id")
             ]
 
+    def list_tokens(self, client_id: str) -> list[dict[str, Any]]:
+        """Token metadata only (never the secret or its hash)."""
+        with self._connect() as db:
+            return [
+                dict(r)
+                for r in db.execute(
+                    "SELECT token_id, created_at, expires_at, revoked_at FROM tokens "
+                    "WHERE client_id=? ORDER BY rowid",  # insertion order
+                    (client_id,),
+                )
+            ]
+
     # -- tokens ---------------------------------------------------------
     def _active_count(self, db: Any, client_id: str) -> int:
         row = db.execute(

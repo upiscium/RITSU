@@ -24,6 +24,13 @@ FIELDS = frozenset(
         "reason",
         "user",
         "source_ip",
+        "server",
+        "tool",
+        "client_id",
+        "token_id",
+        "effect",
+        "count",
+        "rule_id",
     }
 )
 
