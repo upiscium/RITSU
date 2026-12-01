@@ -4,6 +4,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from src.netutil import Network, parse_networks
+
 # Names that must never be registered as MCP servers (admin UI / API / probes).
 RESERVED_NAMES = frozenset({"admin", "api", "health", "healthz", "static", "ui"})
 
@@ -26,6 +28,10 @@ class GatewayConfig:
     status_interval: float = 5.0
     status_group: str | None = None
     max_body: int = 1024 * 1024
+    # Sources in these ranges (e.g. the LAN, which is not encrypted) must arrive over HTTPS,
+    # i.e. through a trusted TLS-terminating proxy. The tailnet is already encrypted.
+    https_required_cidrs: tuple[Network, ...] = ()
+    trusted_proxies: tuple[Network, ...] = ()
     extra: dict[str, str] = field(default_factory=dict)
 
 
@@ -47,4 +53,6 @@ def load_config(path: Path) -> GatewayConfig:
         status_interval=float(data.get("status_interval", 5.0)),
         status_group=data.get("status_group"),
         max_body=int(data.get("max_body", 1024 * 1024)),
+        https_required_cidrs=parse_networks(data.get("https_required_cidrs", [])),
+        trusted_proxies=parse_networks(data.get("trusted_proxies", [])),
     )

@@ -8,6 +8,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients (
@@ -42,9 +43,21 @@ CREATE TABLE IF NOT EXISTS rules (
 """
 
 
+class StoreUnavailable(Exception):
+    pass
+
+
 class Store:
-    def __init__(self, path: Path) -> None:
+    """``read_only`` opens the file with SQLite's ``mode=ro``: it never creates the file,
+    never touches the schema and cannot write (used by the gateway)."""
+
+    def __init__(self, path: Path, read_only: bool = False) -> None:
         self.path = path
+        self.read_only = read_only
+        if read_only:
+            if not path.is_file():
+                raise StoreUnavailable("auth database not found")
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
             os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
@@ -53,7 +66,11 @@ class Store:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path)
+        if self.read_only:
+            uri = "file:" + quote(str(self.path)) + "?mode=ro"
+            db = sqlite3.connect(uri, uri=True, timeout=5.0)
+        else:
+            db = sqlite3.connect(self.path, timeout=5.0)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
         try:

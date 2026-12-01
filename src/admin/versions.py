@@ -35,8 +35,9 @@ class VersionStore:
         self._now = now
 
     def save(self, compose_text: str, env_text: str) -> str:
-        self._dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(self._dir.parent, 0o700)
+        # Never reset the parent: it may be group-traversable for the helper.
+        self._dir.parent.mkdir(exist_ok=True, mode=0o700)
+        self._dir.mkdir(exist_ok=True, mode=0o700)
         os.chmod(self._dir, 0o700)
         stamp = self._now().strftime("%Y%m%dT%H%M%SZ")
         n = 1
