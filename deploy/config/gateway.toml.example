@@ -1,0 +1,15 @@
+# /etc/ritsu/gateway.toml   (owner root:ritsu-gw, mode 0640). Replace every <...>.
+[gateway]
+allowed_hosts = ["<gateway host name>", "<tailnet name or address>"]
+bind = "0.0.0.0"
+port = 8080
+state_dir = "/var/lib/ritsu/state"
+auth_db = "/var/lib/ritsu/auth/auth.sqlite3"
+access_log_dir = "/var/log/ritsu/gateway"
+retention_days = 90
+# Bearer tokens must not cross the (unencrypted) LAN in clear text: require HTTPS for it.
+# The tailnet is encrypted by WireGuard, so it is not listed.
+https_required_cidrs = ["<LAN cidr>"]
+trusted_proxies = ["127.0.0.1/32"]
+status_file = "/run/ritsu-gateway/status.json"
+status_group = "ritsu-read"

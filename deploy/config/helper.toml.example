@@ -1,0 +1,10 @@
+# /etc/ritsu/helper.toml   (owner root:ritsu-helper, mode 0640)
+[helper]
+stacks_root = "/opt/stacks"
+managed_stacks = ["<stack name>"]
+socket = "/run/ritsu/helper.sock"
+# Only this user may use the helper (checked on every connection by peer uid).
+allowed_user = "ritsu-admin"
+# Group access to the socket lets the admin web reach it; the gateway is not a member.
+socket_mode = "0660"
+socket_group = "ritsu-helper"

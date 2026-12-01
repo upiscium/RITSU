@@ -1,0 +1,7 @@
+# /etc/ritsu/external_servers.toml  (owner root:ritsu-admin, mode 0640)
+# MCP servers on other hosts. RITSU registers and publishes them; it never edits or
+# updates them. Use the address the upstream's own host check allows.
+[[server]]
+name = "<server name>"
+endpoint = "<public endpoint path>"
+upstream = "http://<upstream address>:<port>/mcp"

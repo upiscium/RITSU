@@ -1,0 +1,22 @@
+# Acceptance stack: copy this directory to /opt/stacks/acceptance-mock and list
+# "acceptance-mock" in managed_stacks. Everything here passes the compose policy.
+services:
+  mock:
+    build: .
+    environment:
+      MOCK_TOOLS_VERSION: ${MOCK_TOOLS_VERSION}
+      MOCK_HEALTH: ${MOCK_HEALTH}
+      API_TOKEN: ${API_TOKEN}
+    ports:
+      - "127.0.0.1:18000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 2
+      start_period: 3s
+    labels:
+      ritsu.mcp.enable: "true"
+      ritsu.mcp.name: "acceptance-mock"
+      ritsu.mcp.endpoint: "mock"
+      ritsu.mcp.upstream: "http://127.0.0.1:18000/mcp"

@@ -1,0 +1,46 @@
+[Unit]
+Description=RITSU docker helper (the only process that runs docker)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=ritsu-helper
+Group=ritsu-helper
+# docker group = root-equivalent. This is why the helper has fixed verbs and nothing else.
+SupplementaryGroups=docker
+WorkingDirectory=/opt/ritsu/current
+ExecStart=/opt/ritsu/current/.venv/bin/python -m src.admin.helper --config /etc/ritsu/helper.toml
+# Creates /run/ritsu (the socket directory). The gateway is not allowed in.
+RuntimeDirectory=ritsu
+RuntimeDirectoryMode=0750
+# The docker CLI wants a writable home/config directory.
+StateDirectory=ritsu-helper
+Environment=HOME=/var/lib/ritsu-helper DOCKER_CONFIG=/var/lib/ritsu-helper/.docker
+Restart=on-failure
+RestartSec=3
+
+ReadOnlyPaths=/etc/ritsu
+ReadWritePaths=/opt/stacks
+InaccessiblePaths=/var/lib/ritsu /var/log/ritsu
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryMax=512M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target
