@@ -7,17 +7,17 @@ Edits and applies are audited with key NAMES only, never values.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 import tempfile
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
 from . import envfile
+from .locks import StackBusy, stack_lock  # noqa: F401  (StackBusy is re-exported)
 from .policy import validate_compose
 from .stacks import ManagedStacks
 from .versions import VersionStore
@@ -48,10 +48,6 @@ class ComposeRunner(Protocol):
     ) -> dict[str, Any]:
         """Return ``docker compose config --format json`` for the given files."""
         ...
-
-
-class StackBusy(Exception):
-    pass
 
 
 class StaleProposal(Exception):
@@ -131,19 +127,9 @@ class StackEditor:
             ep.read_text(encoding="utf-8") if ep.exists() else "",
         )
 
-    @contextmanager
-    def _lock(self, stack_dir: Path) -> Iterator[None]:
-        meta = stack_dir / ".ritsu"
-        meta.mkdir(exist_ok=True, mode=0o700)
-        fd = os.open(meta / "lock", os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise StackBusy(stack_dir.name) from None
-            yield
-        finally:
-            os.close(fd)
+    @staticmethod
+    def _lock(stack_dir: Path) -> AbstractContextManager[None]:
+        return stack_lock(stack_dir)
 
     # -- public API -----------------------------------------------------
     def view(self, stack: str) -> StackView:
