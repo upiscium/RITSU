@@ -19,6 +19,7 @@ from src.gateway.config import RESERVED_NAMES
 from src.mcp_catalog.fetch import McpFetcher
 from src.mcp_catalog.registry import Registry
 
+from .catalog_ui import CatalogUI
 from .config import WebConfig
 from .stacks_ui import StacksUI
 
@@ -63,3 +64,34 @@ def build_stacks_ui(
         shared=shared,
     )
     return StacksUI(stacks, editor, updater, client, clock)
+
+
+def build_catalog_ui(
+    cfg: WebConfig,
+    audit: Callable[[dict[str, Any]], None],
+    clock: Callable[[], float] = time.time,
+) -> CatalogUI | None:
+    """Catalog, client and status screens. They need the registry state, the auth
+    database and the helper (to read compose labels); without them they are disabled."""
+    needed = (cfg.stacks_root, cfg.helper_socket, cfg.state_dir, cfg.auth_db)
+    if any(v is None for v in needed):
+        return None
+    assert cfg.stacks_root and cfg.helper_socket and cfg.state_dir and cfg.auth_db
+    stacks = ManagedStacks(cfg.stacks_root, cfg.managed_stacks)
+    client = HelperClient(cfg.helper_socket)
+    holder: list[Discovery] = []
+    registry = Registry(
+        cfg.state_dir,
+        lambda stack, service: holder[0].resolver(stack, service),
+        McpFetcher(),
+        reserved=RESERVED_NAMES,
+    )
+    external = (
+        ExternalServers(cfg.external_servers_file)
+        if cfg.external_servers_file
+        else None
+    )
+    discovery = Discovery(stacks, client, registry, external)
+    holder.append(discovery)
+    auth = AuthService(cfg.auth_db)
+    return CatalogUI(discovery, registry, auth, cfg.gateway_status_file, clock, audit)

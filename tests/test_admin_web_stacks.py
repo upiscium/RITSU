@@ -28,6 +28,9 @@ HOST = "admin.test"
 PASSWORD = "pw-" + secrets.token_hex(8)
 SECRET = "sec-" + secrets.token_hex(8)
 NEW_SECRET = "sec-" + secrets.token_hex(8)
+# Unique and long enough that they cannot occur by chance inside the random tokens on a page.
+NAME_VALUE = "name-" + secrets.token_hex(8)
+EXTRA_VALUE = "extra-" + secrets.token_hex(8)
 OLD = "sha256:" + "a" * 64
 COMPOSE = {"services": {"app": {"image": "x<script>alert(1)</script>"}}}
 
@@ -301,14 +304,14 @@ def test_propose_shows_names_only_and_apply_persists_with_a_single_use_proposal(
         form_for(
             c,
             compose_text=json.dumps(COMPOSE),
-            **{"env:NAME": "nb2", "env:API_TOKEN": NEW_SECRET},
+            **{"env:NAME": NAME_VALUE, "env:API_TOKEN": NEW_SECRET},
             new_key="EXTRA_KEY",
-            new_value="v1",
+            new_value=EXTRA_VALUE,
         ),
     )
     assert status == 200 and "Validated" in body
     assert "API_TOKEN" in body and "EXTRA_KEY" in body and "NAME" in body  # names only
-    for value in (SECRET, NEW_SECRET, "v1", "nb2"):
+    for value in (SECRET, NEW_SECRET, EXTRA_VALUE, NAME_VALUE):
         assert value not in body  # never echoed back
     pid = re.search(r"name=proposal value='([^']+)'", body)
     assert pid
@@ -319,8 +322,8 @@ def test_propose_shows_names_only_and_apply_persists_with_a_single_use_proposal(
     on_disk = env.read("netbox", ".env")
     assert (
         f"API_TOKEN={NEW_SECRET}" in on_disk
-        and "NAME=nb2" in on_disk
-        and "EXTRA_KEY=v1" in on_disk
+        and f"NAME={NAME_VALUE}" in on_disk
+        and f"EXTRA_KEY={EXTRA_VALUE}" in on_disk
     )
     assert (
         c.req("POST", "/stacks/netbox/apply", form_for(c, proposal=pid.group(1)))[0]
