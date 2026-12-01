@@ -38,7 +38,7 @@ VMの作成・ACL変更・デプロイは、別途Human承認を取ってから�
    install -D -m 0644 deploy/sysusers.d/ritsu.conf /etc/sysusers.d/ritsu.conf && systemd-sysusers
    install -D -m 0644 deploy/tmpfiles.d/ritsu.conf /etc/tmpfiles.d/ritsu.conf && systemd-tmpfiles --create
    ```
-   **`/opt/stacks` 自体は 0755 root:root のまま**にする（スタックのディレクトリだけを 2750 にする。`find /opt/stacks -type d -exec chmod` は
+   **`/opt/stacks` 自体は 0711 root:root のまま**にする（通過のみ。スタックのディレクトリだけを 2750 にする。`find /opt/stacks -type d -exec chmod` は
    ルートまで変えてしまう）。
 2. **コード**（root所有、読み取り専用）
    ```sh
@@ -92,6 +92,7 @@ VMごと、PVE側で取得する（アプリ側のバックアップ機構は持
 - **ヘルスチェックの誤判定**: `Health` は、ヘルスチェックの無いコンテナと、起動直後のコンテナの両方で空。最初の1回の観測で成功としていたため、起動直後に落ちるコンテナを「健全」と報告した。**連続した複数回の観測**を要求するよう変更
 - 予期しない例外で、画面は汎用の500を返すだけで、ジャーナルに何も出なかった。種類と発生箇所を出力する（メッセージは既定で出さない。`RITSU_LOG_EXCEPTION_MESSAGES=1` で有効）
 - カタログ（キャッシュ）を失うと、管理画面からは復旧できなかった。登録済みのサーバに「再構築」を出す
+- `/opt/stacks` と `/var/lib/ritsu` が 0755 だと、他のユーザー（ゲートウェイ）に、中のディレクトリの名前が見えた。0711（通過のみ）にした
 - 模擬MCPのDockerfileが、`USER nobody` で、権限0640のままコピーされたスクリプトを読めなかった（`COPY --chmod=0644`）
 
 設計上の限界（要判断。#25 に記録）:

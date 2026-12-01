@@ -365,6 +365,9 @@ def test_state_directories_are_only_traversable_and_the_docs_record_the_run() ->
     }
     # others may traverse /var/lib/ritsu (the gateway reaches its state through it) but not list it
     assert tmpfiles["/var/lib/ritsu"][2] == "0711"
+    assert (
+        tmpfiles["/opt/stacks"][2] == "0711"
+    )  # the stacks' names are not listed to the gateway user
     deployment = (ROOT / "docs" / "DEPLOYMENT.md").read_text()
     for finding in (
         "RestrictSUIDSGID",
