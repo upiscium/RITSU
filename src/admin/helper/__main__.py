@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import grp
+import pwd
 import tomllib
 from pathlib import Path
 
@@ -17,10 +18,16 @@ def main(argv: list[str] | None = None) -> int:
     cfg = tomllib.loads(p.parse_args(argv).config.read_text(encoding="utf-8"))["helper"]
     stacks = ManagedStacks(Path(cfg["stacks_root"]), cfg["managed_stacks"])
     gid = grp.getgrnam(cfg["socket_group"]).gr_gid if cfg.get("socket_group") else None
+    # The peer allowed to connect: a user name (resolved here, so configuration does not
+    # depend on a numeric uid that differs per host) or, for tests, a numeric uid.
+    if "allowed_user" in cfg:
+        allowed_uid = pwd.getpwnam(cfg["allowed_user"]).pw_uid
+    else:
+        allowed_uid = int(cfg["allowed_uid"])
     srv = HelperServer(
         Path(cfg["socket"]),
         DockerCompose(stacks),
-        int(cfg["allowed_uid"]),
+        allowed_uid,
         int(str(cfg.get("socket_mode", "0600")), 8),
         gid,
     )

@@ -35,11 +35,13 @@ def build_stacks_ui(
     client = HelperClient(cfg.helper_socket)
     shared = SharedAccess(group=cfg.file_group) if cfg.file_group else None
     holder: list[Discovery] = []
+    state = SharedAccess(group=cfg.state_group) if cfg.state_group else None
     registry = Registry(
         cfg.state_dir,
         lambda stack, service: holder[0].resolver(stack, service),
         McpFetcher(),
         reserved=RESERVED_NAMES,
+        shared=state,
     )
     external = (
         ExternalServers(cfg.external_servers_file)
@@ -47,7 +49,7 @@ def build_stacks_ui(
         else None
     )
     holder.append(Discovery(stacks, client, registry, external))
-    auth = AuthService(cfg.auth_db) if cfg.auth_db else None
+    auth = AuthService(cfg.auth_db, shared=state) if cfg.auth_db else None
 
     def pending(server: str) -> list[str]:
         snap = registry.get(server)
@@ -80,11 +82,13 @@ def build_catalog_ui(
     stacks = ManagedStacks(cfg.stacks_root, cfg.managed_stacks)
     client = HelperClient(cfg.helper_socket)
     holder: list[Discovery] = []
+    state = SharedAccess(group=cfg.state_group) if cfg.state_group else None
     registry = Registry(
         cfg.state_dir,
         lambda stack, service: holder[0].resolver(stack, service),
         McpFetcher(),
         reserved=RESERVED_NAMES,
+        shared=state,
     )
     external = (
         ExternalServers(cfg.external_servers_file)
@@ -93,5 +97,5 @@ def build_catalog_ui(
     )
     discovery = Discovery(stacks, client, registry, external)
     holder.append(discovery)
-    auth = AuthService(cfg.auth_db)
+    auth = AuthService(cfg.auth_db, shared=state)
     return CatalogUI(discovery, registry, auth, cfg.gateway_status_file, clock, audit)

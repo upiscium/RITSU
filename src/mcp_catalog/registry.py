@@ -16,6 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from src.admin.perms import SharedAccess, file_perms
+
 from .fetch import FetchError, McpFetcher
 from .labels import NAME_RE, Candidate
 from .snapshot import CatalogDiff, CatalogSnapshot, build_snapshot, diff_snapshots
@@ -30,10 +32,14 @@ class RegistrationError(Exception):
         self.detail = detail
 
 
-def _write_atomic(path: Path, data: Any) -> None:
+def _write_atomic(path: Path, data: Any, shared: SharedAccess | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    mode, gid = file_perms(shared, 0o600)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
     try:
+        if gid is not None:  # the gateway (a different user) reads this file
+            os.fchown(fd, -1, gid)
+        os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
         os.replace(tmp, path)
@@ -58,6 +64,7 @@ class Registry:
         resolver: Resolver,
         fetcher: McpFetcher | None = None,
         reserved: frozenset[str] = frozenset(),
+        shared: SharedAccess | None = None,
         now: Callable[[], str] = _now,
     ) -> None:
         self._regs = state_dir / "registrations.json"
@@ -65,6 +72,7 @@ class Registry:
         self._resolver = resolver
         self._fetcher = fetcher or McpFetcher()
         self._reserved = reserved
+        self._shared = shared
         self._now = now
 
     # -- registration (explicit administrator action) -------------------
@@ -89,8 +97,8 @@ class Registry:
         regs[name] = {"stack": candidate.stack, "service": candidate.service}
         cat = self._load_catalog()
         cat[name] = snap.to_dict()
-        _write_atomic(self._catalog, cat)
-        _write_atomic(self._regs, regs)
+        _write_atomic(self._catalog, cat, self._shared)
+        _write_atomic(self._regs, regs, self._shared)
         return snap
 
     def unregister(self, name: str) -> None:
@@ -100,8 +108,8 @@ class Registry:
         del regs[name]
         cat = self._load_catalog()
         cat.pop(name, None)
-        _write_atomic(self._regs, regs)
-        _write_atomic(self._catalog, cat)
+        _write_atomic(self._regs, regs, self._shared)
+        _write_atomic(self._catalog, cat, self._shared)
 
     # -- catalog (derived, rebuildable) ---------------------------------
     def _load_catalog(self) -> dict[str, Any]:
@@ -141,7 +149,7 @@ class Registry:
         old = self.get(name)
         cat = self._load_catalog()
         cat[name] = new.to_dict()
-        _write_atomic(self._catalog, cat)
+        _write_atomic(self._catalog, cat, self._shared)
         return diff_snapshots(old, new) if old else None
 
     def preview(self, name: str) -> tuple[CatalogSnapshot, CatalogDiff | None]:

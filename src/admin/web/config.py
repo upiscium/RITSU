@@ -37,6 +37,9 @@ class WebConfig:
     auth_db: Path | None = None  # client accounts, publication approvals
     external_servers_file: Path | None = None
     file_group: str | None = None  # group of the docker helper (shared files)
+    state_group: str | None = (
+        None  # group of the gateway (auth DB, registry state it reads)
+    )
     health_timeout: float = 120.0
     gateway_status_file: Path | None = None  # written by the gateway (status.json)
 
@@ -71,6 +74,7 @@ def load_config(path: Path) -> WebConfig:
         auth_db=_path(d.get("auth_db")),
         external_servers_file=_path(d.get("external_servers_file")),
         file_group=d.get("file_group"),
+        state_group=d.get("state_group"),
         health_timeout=float(d.get("health_timeout", 120)),
         gateway_status_file=_path(d.get("gateway_status_file")),
     )
