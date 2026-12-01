@@ -5,7 +5,8 @@ from __future__ import annotations
 import http.client
 import json
 import threading
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -198,6 +199,17 @@ class Env:
             out += [json.loads(line) for line in p.read_text().splitlines()]
         return out
 
+    def wait_records(
+        self, done: Callable[[list[dict[str, Any]]], bool]
+    ) -> list[dict[str, Any]]:
+        """The gateway logs after sending the response, so poll until the records appear."""
+        deadline = time.monotonic() + 5
+        recs = self.records()
+        while not done(recs) and time.monotonic() < deadline:
+            time.sleep(0.05)
+            recs = self.records()
+        return recs
+
 
 @pytest.fixture
 def env(tmp_path: Path) -> Iterator[Env]:
@@ -378,7 +390,13 @@ def test_access_log_traces_actor_and_hides_secrets(env: Env) -> None:
     env.call(
         "/netbox/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, token=None
     )
-    recs = env.records()
+    recs = env.wait_records(
+        lambda r: (
+            any(x["outcome"] == "unauthenticated" for x in r)
+            and any(x.get("tool") == "read" and x["phase"] == "final" for x in r)
+            and any(x.get("tool") == "write" and x["outcome"] == "denied" for x in r)
+        )
+    )
     text = json.dumps(recs)
     for secret in ("hunter2-secret", "s3cret", env.tokens["muse"], "Bearer"):
         assert secret not in text
