@@ -29,6 +29,19 @@ class WebConfig:
     max_failures: int = 5
     failure_window: float = 900.0
     scrypt_n: int = 2**15
+    # Stack management (optional: without stacks_root the stack screens are disabled)
+    stacks_root: Path | None = None
+    managed_stacks: tuple[str, ...] = ()
+    helper_socket: Path | None = None
+    state_dir: Path | None = None  # registry state (registrations, catalog)
+    auth_db: Path | None = None  # client accounts, publication approvals
+    external_servers_file: Path | None = None
+    file_group: str | None = None  # group of the docker helper (shared files)
+    health_timeout: float = 120.0
+
+
+def _path(value: str | None) -> Path | None:
+    return Path(value) if value else None
 
 
 def load_config(path: Path) -> WebConfig:
@@ -50,4 +63,12 @@ def load_config(path: Path) -> WebConfig:
         max_failures=int(d.get("max_failures", 5)),
         failure_window=float(d.get("failure_window", 900)),
         scrypt_n=int(d.get("scrypt_n", 2**15)),
+        stacks_root=_path(d.get("stacks_root")),
+        managed_stacks=tuple(d.get("managed_stacks", [])),
+        helper_socket=_path(d.get("helper_socket")),
+        state_dir=_path(d.get("state_dir")),
+        auth_db=_path(d.get("auth_db")),
+        external_servers_file=_path(d.get("external_servers_file")),
+        file_group=d.get("file_group"),
+        health_timeout=float(d.get("health_timeout", 120)),
     )

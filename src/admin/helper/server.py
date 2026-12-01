@@ -65,10 +65,14 @@ class _Handler(socketserver.StreamRequestHandler):
                 socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
             ),
         )
+        # Read the (bounded) request line first, even for a peer that will be refused:
+        # answering and closing before the client has finished sending can reset the
+        # connection and hide the reason from the client. The request is never used
+        # for a refused peer.
+        line = self.rfile.readline(MAX_REQUEST + 1)
         if uid != self.server.allowed_uid:
             self._send({"ok": False, "error": "peer not allowed"})
             return
-        line = self.rfile.readline(MAX_REQUEST + 1)
         if not line or len(line) > MAX_REQUEST:
             self._send({"ok": False, "error": "request too large"})
             return

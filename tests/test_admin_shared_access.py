@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import grp
 import os
+import shutil
 import stat
+import tempfile
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -255,3 +257,22 @@ socket_group = "{GROUP}"
     monkeypatch.setattr(HelperServer, "serve_forever", fake_serve)
     assert helper_main.main(["--config", str(cfg)]) == 0
     assert started == {"mode": 0o660, "gid": GID}
+
+
+def test_a_refused_peer_always_learns_why(helper_env: Any) -> None:
+    """The server reads the request before refusing, so a refused client is never cut off
+    mid-send (which used to surface intermittently as "helper unavailable")."""
+    dc, _tmp = helper_env
+    # AF_UNIX paths are limited to ~107 characters and CI temp directories are long,
+    # so the socket lives in its own short directory.
+    short = Path(tempfile.mkdtemp(prefix="rs", dir="/tmp"))
+    sock = short / "r.sock"
+    srv = serve(dc, sock, allowed_uid=os.getuid() + 1)
+    try:
+        for _ in range(60):
+            with pytest.raises(ComposeError, match="peer not allowed"):
+                HelperClient(sock, timeout=5).ps("netbox")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        shutil.rmtree(short, ignore_errors=True)

@@ -23,6 +23,7 @@ from src.netutil import effective_client
 
 from .auth import CredentialStore, SessionStore, Throttle
 from .config import Address, Network, WebConfig
+from .stacks_ui import StacksUI
 
 COOKIE = "ritsu_admin_session"
 LOGIN_CSRF_COOKIE = "ritsu_admin_login"
@@ -58,7 +59,9 @@ class AdminWeb:
         audit: Callable[[dict[str, Any]], None],
         stacks: Callable[[], list[str]] = list,
         clock: Callable[[], float] = time.time,
+        ui: StacksUI | None = None,
     ) -> None:
+        self.ui = ui
         self.config = config
         self.creds = creds
         self.audit = audit
@@ -122,15 +125,18 @@ class AdminWeb:
                 attrs = f"{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
                 return attrs + ("; Secure" if secure else "")
 
-            def _form(self) -> dict[str, str] | None:
+            def _form(
+                self, max_bytes: int = MAX_FORM, max_fields: int = 10
+            ) -> dict[str, str] | None:
                 try:
                     n = int(self.headers.get("Content-Length", ""))
                 except ValueError:
                     return None
-                if not 0 <= n <= MAX_FORM:
+                if not 0 <= n <= max_bytes:
                     return None
                 data = parse_qs(
-                    self.rfile.read(n).decode("utf-8", "replace"), max_num_fields=10
+                    self.rfile.read(n).decode("utf-8", "replace"),
+                    max_num_fields=max_fields,
                 )
                 return {k: v[0] for k, v in data.items()}
 
@@ -222,6 +228,8 @@ class AdminWeb:
                     return self._logout(ip, https)
                 if path == "/" and self.command == "GET":
                     return self._index(ip)
+                if path == "/stacks" or path.startswith("/stacks/"):
+                    return self._stacks_ui(path, ip)
                 self._send(404, _page("Not found", "<p>not found</p>"))
 
             # ---- pages --------------------------------------------------
@@ -298,12 +306,41 @@ class AdminWeb:
                 self._audit(event="logout", user=s.user, source_ip=ip)
                 self._redirect("/login", [self._set_cookie(COOKIE, "", https, 0)])
 
+            def _stacks_ui(self, path: str, ip: str) -> None:
+                found = self._session(ip)
+                if found is None:
+                    return self._redirect("/login")
+                if app.ui is None:
+                    return self._send(404, _page("Not found", "<p>not found</p>"))
+                _, s = found
+                form: dict[str, str] = {}
+                if self.command == "POST":
+                    parsed = self._form(app.ui.max_form_bytes, 400)
+                    if parsed is None:
+                        return self._send(
+                            400, _page("Bad request", "<p>invalid form</p>")
+                        )
+                    if not hmac.compare_digest(parsed.get("csrf", ""), s.csrf):
+                        return self._send(
+                            403, _page("Forbidden", "<p>invalid CSRF token</p>")
+                        )
+                    form = parsed
+                query = {
+                    k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()
+                }
+                res = app.ui.handle(self.command, path, query, form, s.user, s.csrf)
+                body = _page("ritsu admin", res.body) if res.body else b""
+                self._send(res.status, body, res.headers)
+
             def _index(self, ip: str) -> None:
                 found = self._session(ip)
                 if found is None:
                     return self._redirect("/login")
                 _, s = found
-                stacks = "".join(f"<li>{html.escape(n)}</li>" for n in app.stacks())
+                stacks = "".join(
+                    f"<li><a href='/stacks/{html.escape(n)}'>{html.escape(n)}</a></li>"
+                    for n in app.stacks()
+                )
                 body = (
                     f"<h1>ritsu admin</h1><p>signed in as {html.escape(s.user)}</p>"
                     f"<h2>Managed stacks</h2><ul>{stacks}</ul>"
