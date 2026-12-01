@@ -83,7 +83,9 @@ class Registry:
             raw = self._fetcher.fetch(candidate.upstream)
         except FetchError as exc:
             raise RegistrationError(exc.code, exc.detail) from exc
-        snap = build_snapshot(name, candidate.upstream, self._now(), raw)
+        snap = build_snapshot(
+            name, candidate.upstream, self._now(), raw, candidate.endpoint or None
+        )
         regs[name] = {"stack": candidate.stack, "service": candidate.service}
         cat = self._load_catalog()
         cat[name] = snap.to_dict()
@@ -133,7 +135,9 @@ class Registry:
             raw = self._fetcher.fetch(candidate.upstream)
         except FetchError as exc:
             raise RegistrationError(exc.code, exc.detail) from exc
-        new = build_snapshot(name, candidate.upstream, self._now(), raw)
+        new = build_snapshot(
+            name, candidate.upstream, self._now(), raw, candidate.endpoint or None
+        )
         old = self.get(name)
         cat = self._load_catalog()
         cat[name] = new.to_dict()
@@ -153,7 +157,9 @@ class Registry:
             raw = self._fetcher.fetch(candidate.upstream)
         except FetchError as exc:
             raise RegistrationError(exc.code, exc.detail) from exc
-        live = build_snapshot(name, candidate.upstream, self._now(), raw)
+        live = build_snapshot(
+            name, candidate.upstream, self._now(), raw, candidate.endpoint or None
+        )
         old = self.get(name)
         return live, (diff_snapshots(old, live) if old else None)
 

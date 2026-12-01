@@ -67,9 +67,11 @@ class StateResolver:
         if not raw:
             return None
         snap = CatalogSnapshot.from_dict(raw)
-        return ServerInfo(
-            server, urlsplit(snap.source).path.strip("/"), snap.source, snap
-        )
+        # Declared endpoint (compose label); older catalogs fall back to the upstream path.
+        endpoint = snap.endpoint
+        if endpoint is None:
+            endpoint = urlsplit(snap.source).path.strip("/")
+        return ServerInfo(server, endpoint, snap.source, snap)
 
 
 @dataclass
