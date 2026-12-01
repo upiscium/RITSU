@@ -34,7 +34,12 @@ class HelperServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
     def __init__(
-        self, socket_path: Path, executor: DockerCompose, allowed_uid: int
+        self,
+        socket_path: Path,
+        executor: DockerCompose,
+        allowed_uid: int,
+        socket_mode: int = 0o600,
+        socket_gid: int | None = None,
     ) -> None:
         self.executor = executor
         self.allowed_uid = allowed_uid
@@ -44,7 +49,10 @@ class HelperServer(socketserver.ThreadingUnixStreamServer):
             super().__init__(str(socket_path), _Handler)
         finally:
             os.umask(old)
-        os.chmod(socket_path, 0o600)
+        # A group-accessible socket does not widen access: the peer uid is still checked.
+        if socket_gid is not None:
+            os.chown(socket_path, -1, socket_gid)
+        os.chmod(socket_path, socket_mode)
 
 
 class _Handler(socketserver.StreamRequestHandler):
