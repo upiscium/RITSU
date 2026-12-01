@@ -1,7 +1,9 @@
 # Local TLS-terminating proxy (one option; any proxy that sets X-Forwarded-For/-Proto
 # and listens only for the LAN works). The gateway and the admin web trust it through
 # `trusted_proxies = ["127.0.0.1/32"]`, so it must connect from 127.0.0.1.
-# Certificates: use the same DNS-01 method as the rest of the network.
+# Certificates: use the same DNS-01 method as the rest of the network. For an acceptance run
+# without public DNS, add `tls internal` to each site (Caddy's own local CA) and trust that CA
+# on the test client.
 <gateway host name> {
 	reverse_proxy 127.0.0.1:8080
 }

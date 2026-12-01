@@ -552,3 +552,53 @@ def test_wiring_builds_the_screens_only_when_configured(tmp_path: Path) -> None:
         gateway_status_file=tmp_path / "status.json",
     )
     assert isinstance(build_catalog_ui(cfg, lambda e: None), CatalogUI)
+
+
+def test_a_lost_catalog_can_be_rebuilt_from_the_ui(env: Env) -> None:
+    """Found on the acceptance VM: after catalog.json was deleted the registered server vanished
+    from the UI and every route answered 404, so there was no way back except the library."""
+    c = env.client()
+    env.register(c)
+    before = env.registry.get("netbox")
+    assert before is not None
+    env.auth.approve_tools(before, ["read"])  # an approval made earlier
+    env.registry.clear_catalog()  # the cache is lost
+
+    body = c.req("GET", "/catalog")[1]
+    assert (
+        "catalog missing" in body and "/catalog/netbox/refresh" in body
+    )  # still listed, with a way back
+    status, page = c.req("GET", "/catalog/netbox")
+    assert (
+        status == 200
+        and "catalog for this server is missing" in page
+        and "Rebuild" in page
+    )
+    for action in (
+        "approve",
+        "preview",
+        "unpublish",
+    ):  # nothing else applies without a catalog
+        assert (
+            c.post(f"/catalog/netbox/{action}", **{"tool:read": "1", "tool": "read"})[0]
+            == 409
+        )
+    assert c.req("GET", "/catalog/ghost")[0] == 404  # unregistered is still 404
+
+    status, page = c.post("/catalog/netbox/refresh")
+    assert status == 200 and "rebuilt from the upstream" in page
+    after = env.registry.get("netbox")
+    assert (
+        after is not None and after.hash == before.hash
+    )  # the same content, rebuilt from the upstream
+    assert env.auth.pending_tools(after) == [
+        "write"
+    ]  # the earlier approval still applies (matched by hash)
+    assert "catalog missing" not in c.req("GET", "/catalog")[1]
+    assert any(e["event"] == "catalog_refreshed" for e in env.events)
+
+    env.registry.clear_catalog()  # and an upstream that is down leaves it missing, with a reason
+    env.fetcher.fail = True
+    status, page = c.post("/catalog/netbox/refresh")
+    assert status == 502 and "unreachable" in page
+    assert env.registry.get("netbox") is None

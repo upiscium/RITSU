@@ -71,13 +71,31 @@ class CatalogUI:
     def _log(self, user: str, event: str, **fields: Any) -> None:
         self._audit({"event": event, "actor": user, **fields})
 
+    def _is_registered(self, server: str) -> bool:
+        return (
+            bool(_NAME_RE.fullmatch(server))
+            and server in self._registry.registrations()
+        )
+
     def _snapshot(self, server: str) -> CatalogSnapshot | None:
-        if (
-            not _NAME_RE.fullmatch(server)
-            or server not in self._registry.registrations()
-        ):
-            return None
-        return self._registry.get(server)
+        return self._registry.get(server) if self._is_registered(server) else None
+
+    def _missing(
+        self, server: str, method: str, rest: list[str], user: str, csrf: str
+    ) -> Response:
+        if rest[1:] == ["refresh"] and method == "POST":
+            return self._refresh(server, user)
+        if len(rest) == 1 and method == "GET":
+            return self._page(
+                f"Server {server}",
+                f"{self._nav()}<p><b>The catalog for this server is missing</b> (it is a cache "
+                "and can be rebuilt). Fetch it again from the registered upstream. Approvals "
+                "and client rules are kept elsewhere and apply again once the catalog is back, "
+                "as long as the tools have not changed.</p>"
+                f"<form method=post action='/catalog/{_e(server)}/refresh'>{self._csrf(csrf)}"
+                "<button>Rebuild the catalog</button></form>",
+            )
+        return Response(409, "<p>the catalog is missing: rebuild it first</p>")
 
     def _client_exists(self, client_id: str) -> bool:
         return bool(_NAME_RE.fullmatch(client_id)) and any(
@@ -120,9 +138,14 @@ class CatalogUI:
         if rest == ["register"]:
             return self._register(form, user) if method == "POST" else Response(405)
         server = rest[0]
-        snap = self._snapshot(server)
-        if snap is None:
+        if not self._is_registered(server):
             return Response(404, "<p>not found</p>")
+        snap = self._registry.get(server)
+        if snap is None:
+            # The catalog is a cache and can be lost (found on the acceptance VM: after
+            # catalog.json was deleted there was no way back in the UI). A registered server
+            # without a snapshot can be rebuilt by fetching it again; nothing else applies.
+            return self._missing(server, method, rest, user, csrf)
         if len(rest) == 1:
             return (
                 self._server(server, snap, csrf) if method == "GET" else Response(405)
@@ -164,7 +187,16 @@ class CatalogUI:
         )
         errs = "".join(f"<li>{_e(e.stack)}: {_e(e.reason)}</li>" for e in errors)
         servers = []
-        for s in self._registry.list_catalog():
+        for name in sorted(self._registry.registrations()):
+            s = self._registry.get(name)
+            if s is None:  # registered, but the (rebuildable) catalog entry is gone
+                servers.append(
+                    f"<tr><td><a href='/catalog/{_e(name)}'>{_e(name)}</a></td>"
+                    "<td colspan=3><b>catalog missing</b></td><td>"
+                    f"<form method=post action='/catalog/{_e(name)}/refresh'>{self._csrf(csrf)}"
+                    "<button>Rebuild</button></form></td></tr>"
+                )
+                continue
             pending = self._auth.pending_tools(s)
             servers.append(
                 f"<tr><td><a href='/catalog/{_e(s.server)}'>{_e(s.server)}</a></td>"
@@ -305,9 +337,14 @@ class CatalogUI:
                 f"<p>not refreshed (the catalog is unchanged): {_e(exc.reason)} {_e(exc.detail)}</p>",
             )
         self._log(user, "catalog_refreshed", server=server)
+        what = (
+            "the catalog was rebuilt from the upstream"
+            if diff is None
+            else self._diff_text(diff)
+        )
         return self._page(
             "Refreshed",
-            f"<p>{_e(self._diff_text(diff))}.</p><p>New or changed tools stay unpublished "
+            f"<p>{_e(what)}.</p><p>New or changed tools stay unpublished "
             f"until approved.</p><p><a href='/catalog/{_e(server)}'>review</a></p>",
         )
 
