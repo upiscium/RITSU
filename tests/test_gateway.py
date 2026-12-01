@@ -29,7 +29,16 @@ class Upstream:
     def __init__(self, name: str) -> None:
         self.name = name
         self.tools = [
-            {"name": "read", "description": "r", "inputSchema": {"type": "object"}},
+            {
+                "name": "read",
+                "title": "Read",
+                "description": "r",
+                "inputSchema": {"type": "object"},
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {"result": {"type": "string"}},
+                },
+            },
             {"name": "write", "description": "w", "inputSchema": {"type": "object"}},
         ]
         self.calls: list[str] = []
@@ -514,3 +523,29 @@ def test_access_log_rejects_unlisted_fields_and_prunes(tmp_path: Path) -> None:
     log.write({"outcome": "ok"})
     assert not old.exists() and keep.exists()
     assert (now - timedelta(days=1)).strftime("%Y-%m-%d") in keep.name
+
+
+def test_title_and_output_schema_are_kept_hashed_and_relayed(env: Env) -> None:
+    sid = env.session("/netbox/mcp")
+    read = env.rpc("/netbox/mcp", "tools/list", sid=sid)["result"]["tools"][0]
+    assert read["title"] == "Read" and read["outputSchema"]["type"] == "object"
+    # a change to outputSchema alone changes the hash: unexposed until re-approved
+    env.ups["netbox"].tools[0]["outputSchema"] = {"type": "string"}
+    env.reg.refresh("netbox")
+    snap = env.reg.get("netbox")
+    assert snap is not None and env.auth.pending_tools(snap) == ["read"]
+    r = env.rpc("/netbox/mcp", "tools/call", {"name": "read"}, sid=sid)
+    assert r["error"]["data"]["reason"] == "unpublished"
+
+
+def test_old_format_catalog_without_new_fields_still_loads(env: Env) -> None:
+    from src.mcp_catalog.snapshot import CatalogSnapshot
+
+    snap = env.reg.get("obsidian")
+    assert snap is not None
+    d = snap.to_dict()
+    for t in d["tools"]:
+        t.pop("title", None)
+        t.pop("output_schema", None)
+    loaded = CatalogSnapshot.from_dict(d)
+    assert all(t.title is None and t.output_schema is None for t in loaded.tools)

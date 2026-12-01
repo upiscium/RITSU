@@ -60,14 +60,21 @@ class ToolEntry:
     annotations: dict[str, Any]
     effect: Effect
     hash: str
+    title: str | None = None
+    output_schema: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "name": self.name,
             "description": self.description,
             "input_schema": self.input_schema,
             "annotations": self.annotations,
         }
+        if self.title is not None:
+            d["title"] = self.title
+        if self.output_schema is not None:
+            d["output_schema"] = self.output_schema
+        return d
 
 
 def _tool(raw: dict[str, Any]) -> ToolEntry:
@@ -75,12 +82,21 @@ def _tool(raw: dict[str, Any]) -> ToolEntry:
     ann: dict[str, Any] = raw_ann if isinstance(raw_ann, dict) else {}
     raw_desc = raw.get("description")
     desc: str = raw_desc if isinstance(raw_desc, str) else ""
-    body = {
+    raw_title = raw.get("title")
+    title: str | None = raw_title if isinstance(raw_title, str) else None
+    raw_out = raw.get("outputSchema")
+    out: dict[str, Any] | None = raw_out if isinstance(raw_out, dict) else None
+    body: dict[str, Any] = {
         "name": raw["name"],
         "description": desc,
         "input_schema": raw["inputSchema"],
         "annotations": ann,
     }
+    # Added only when present, so hashes of tools without them are unchanged.
+    if title is not None:
+        body["title"] = title
+    if out is not None:
+        body["output_schema"] = out
     return ToolEntry(
         raw["name"],
         desc,
@@ -88,6 +104,8 @@ def _tool(raw: dict[str, Any]) -> ToolEntry:
         ann,
         classify_effect(ann),
         canonical_hash(body),
+        title,
+        out,
     )
 
 
@@ -129,6 +147,8 @@ class CatalogSnapshot:
                     "description": t["description"],
                     "inputSchema": t["input_schema"],
                     "annotations": t["annotations"],
+                    "title": t.get("title"),
+                    "outputSchema": t.get("output_schema"),
                 }
             )
             for t in d["tools"]
@@ -200,7 +220,13 @@ def diff_snapshots(old: CatalogSnapshot, new: CatalogSnapshot) -> CatalogDiff:
         if o[name].hash != n[name].hash:
             fields = tuple(
                 f
-                for f in ("description", "input_schema", "annotations")
+                for f in (
+                    "title",
+                    "description",
+                    "input_schema",
+                    "output_schema",
+                    "annotations",
+                )
                 if getattr(o[name], f) != getattr(n[name], f)
             )
             changed.append((name, fields))

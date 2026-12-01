@@ -318,6 +318,10 @@ class Gateway:
                             "description": t.description,
                             "inputSchema": t.input_schema,
                         }
+                        if t.title is not None:
+                            entry["title"] = t.title
+                        if t.output_schema is not None:
+                            entry["outputSchema"] = t.output_schema
                         if t.annotations:
                             entry["annotations"] = t.annotations
                         out.append(entry)
