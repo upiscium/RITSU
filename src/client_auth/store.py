@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
+from src.admin.perms import SharedAccess, file_perms
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients (
   client_id TEXT PRIMARY KEY,
@@ -51,7 +53,12 @@ class Store:
     """``read_only`` opens the file with SQLite's ``mode=ro``: it never creates the file,
     never touches the schema and cannot write (used by the gateway)."""
 
-    def __init__(self, path: Path, read_only: bool = False) -> None:
+    def __init__(
+        self,
+        path: Path,
+        read_only: bool = False,
+        shared: SharedAccess | None = None,
+    ) -> None:
         self.path = path
         self.read_only = read_only
         if read_only:
@@ -59,8 +66,12 @@ class Store:
                 raise StoreUnavailable("auth database not found")
             return
         path.parent.mkdir(parents=True, exist_ok=True)
+        mode, gid = file_perms(shared, 0o600)
         if not path.exists():
-            os.close(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600))
+            os.close(os.open(path, os.O_CREAT | os.O_WRONLY, mode))
+        if gid is not None:  # readable by the gateway's group (it opens this read-only)
+            os.chown(path, -1, gid)
+            os.chmod(path, mode)
         with self.connect() as db:
             db.executescript(SCHEMA)
 

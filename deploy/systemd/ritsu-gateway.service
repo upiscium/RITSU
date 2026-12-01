@@ -1,0 +1,42 @@
+[Unit]
+Description=RITSU gateway (data plane)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ritsu-gw
+Group=ritsu-gw
+# Read access to the auth database / registry state the admin web writes.
+SupplementaryGroups=ritsu-read
+WorkingDirectory=/opt/ritsu/current
+ExecStart=/opt/ritsu/current/.venv/bin/python -m src.gateway --config /etc/ritsu/gateway.toml
+Restart=on-failure
+RestartSec=3
+
+# The gateway can read state but not write it, and can never reach docker or the stacks.
+ReadOnlyPaths=/var/lib/ritsu/state /var/lib/ritsu/auth /etc/ritsu
+ReadWritePaths=/var/log/ritsu/gateway /run/ritsu-gateway
+InaccessiblePaths=/opt/stacks /run/docker.sock /var/run/docker.sock /var/lib/ritsu/admin /var/log/ritsu/admin /run/ritsu
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryMax=512M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

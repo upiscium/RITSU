@@ -1,0 +1,10 @@
+# Local TLS-terminating proxy (one option; any proxy that sets X-Forwarded-For/-Proto
+# and listens only for the LAN works). The gateway and the admin web trust it through
+# `trusted_proxies = ["127.0.0.1/32"]`, so it must connect from 127.0.0.1.
+# Certificates: use the same DNS-01 method as the rest of the network.
+<gateway host name> {
+	reverse_proxy 127.0.0.1:8080
+}
+<admin host name> {
+	reverse_proxy 127.0.0.1:8443
+}

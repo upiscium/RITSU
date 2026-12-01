@@ -1,0 +1,43 @@
+[Unit]
+Description=RITSU admin web (management plane)
+After=network-online.target ritsu-admin-helper.service
+Wants=network-online.target
+Requires=ritsu-admin-helper.service
+
+[Service]
+Type=simple
+User=ritsu-admin
+Group=ritsu-admin
+# ritsu-read: state the gateway reads. ritsu-helper: files the helper reads and its socket.
+SupplementaryGroups=ritsu-read ritsu-helper
+WorkingDirectory=/opt/ritsu/current
+ExecStart=/opt/ritsu/current/.venv/bin/python -m src.admin.web --config /etc/ritsu/admin-web.toml serve
+Restart=on-failure
+RestartSec=3
+
+# The only writer of state. It edits the stacks' files but has no docker of its own.
+ReadOnlyPaths=/etc/ritsu /run/ritsu-gateway
+ReadWritePaths=/var/lib/ritsu/state /var/lib/ritsu/auth /var/lib/ritsu/admin /var/log/ritsu/admin /opt/stacks
+InaccessiblePaths=/run/docker.sock /var/run/docker.sock /var/log/ritsu/gateway
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryMax=512M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

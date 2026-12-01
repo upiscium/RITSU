@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from src.admin.perms import SharedAccess
 from src.mcp_catalog.snapshot import CatalogSnapshot, ToolEntry
 
 from .store import Store
@@ -65,8 +66,9 @@ class AuthService:
         now: Callable[[], str] = _now,
         oplog: Callable[[dict[str, Any]], None] | None = None,
         read_only: bool = False,
+        shared: SharedAccess | None = None,
     ) -> None:
-        self._store = Store(db_path, read_only)
+        self._store = Store(db_path, read_only, shared)
         self._now = now
         self._oplog = oplog or (lambda event: None)
 

@@ -1,0 +1,24 @@
+# /etc/ritsu/admin-web.toml   (owner root:ritsu-admin, mode 0640). Replace every <...>.
+[admin_web]
+# Never 0.0.0.0. The LAN reaches the admin web only through the local TLS proxy
+# (which connects from 127.0.0.1); the tailnet connects directly (WireGuard encrypts it).
+binds = ["127.0.0.1:8443", "<tailnet-side address>:8443"]
+allowed_hosts = ["<admin host name>"]
+allowed_cidrs = ["<tailnet cidr>", "<LAN cidr>"]
+# The LAN is unencrypted: it must arrive over HTTPS, via the local TLS proxy below.
+https_required_cidrs = ["<LAN cidr>"]
+trusted_proxies = ["127.0.0.1/32"]
+credentials_file = "/var/lib/ritsu/admin/credentials.json"
+audit_dir = "/var/log/ritsu/admin"
+
+stacks_root = "/opt/stacks"
+managed_stacks = ["<stack name>"]
+helper_socket = "/run/ritsu/helper.sock"
+state_dir = "/var/lib/ritsu/state"
+auth_db = "/var/lib/ritsu/auth/auth.sqlite3"
+external_servers_file = "/etc/ritsu/external_servers.toml"
+gateway_status_file = "/run/ritsu-gateway/status.json"
+# Files the docker helper must read, and the state the gateway must read.
+file_group = "ritsu-helper"
+state_group = "ritsu-read"
+health_timeout = 120
