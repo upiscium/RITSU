@@ -47,9 +47,11 @@ def _registry(state_dir: Path, name: str) -> Registry:
         state_dir, resolver=lambda s, v: Candidate(s, v, name, "", "")
     ).get(name)
     source = stored.source if stored else ""
+    endpoint = (stored.endpoint if stored else None) or ""
 
     def resolver(stack: str, service: str) -> Candidate:
-        return Candidate(stack, service, name, "", source)
+        # Interim (no compose access): keep the declared endpoint recorded at registration.
+        return Candidate(stack, service, name, endpoint, source)
 
     return Registry(state_dir, resolver)
 
