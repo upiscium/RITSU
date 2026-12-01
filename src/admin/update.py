@@ -24,6 +24,7 @@ from src.mcp_catalog.snapshot import CatalogDiff
 from . import envfile
 from .editor import ComposeError, _atomic_write
 from .locks import stack_lock
+from .perms import SharedAccess, file_perms, prepare_dir
 from .stacks import ManagedStacks
 
 AUDIT_FIELDS = frozenset({"event", "stack", "services", "actor", "result", "reason"})
@@ -116,7 +117,9 @@ class Updater:
         health_interval: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        shared: SharedAccess | None = None,
     ) -> None:
+        self._shared = shared
         self._stacks = stacks
         self._ops = ops
         self._refresh = refresh_catalog
@@ -198,10 +201,12 @@ class Updater:
                 FAILED_NO_ROLLBACK, stack, reason, message, tuple(steps)
             )
         override = d / ".ritsu" / "override.yml"
+        mode, gid = file_perms(self._shared, 0o600)  # the helper must read it
         _atomic_write(
             override,
             json.dumps({"services": {s: {"image": before[s]} for s in names}}),
-            0o600,
+            mode,
+            gid,
         )
         try:
             steps.append("rollback_up")
@@ -245,6 +250,7 @@ class Updater:
     ) -> UpdateResult:
         d = self._stacks.path(stack)
         with stack_lock(d):
+            prepare_dir(d / ".ritsu", self._shared)
             env_path = d / ".env"
             secrets = envfile.secret_values(
                 envfile.parse_env(env_path.read_text(encoding="utf-8"))
