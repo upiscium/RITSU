@@ -17,6 +17,7 @@ from src.mcp_catalog.registry import RegistrationError, Registry
 from src.mcp_catalog.snapshot import CatalogSnapshot
 
 from .editor import ComposeError
+from .external import EXTERNAL_STACK, ExternalError, ExternalServers
 from .stacks import ManagedStacks, NotManaged
 
 _UNRESOLVED = re.compile(r"\$")
@@ -50,13 +51,25 @@ def _labels(service: dict[str, Any]) -> dict[str, str]:
 
 class Discovery:
     def __init__(
-        self, stacks: ManagedStacks, reader: ConfigReader, registry: Registry
+        self,
+        stacks: ManagedStacks,
+        reader: ConfigReader,
+        registry: Registry,
+        external: ExternalServers | None = None,
     ) -> None:
         self._stacks = stacks
+        self._external = external
         self._reader = reader
         self._registry = registry
 
     def _services(self, stack: str) -> dict[str, Any]:
+        if stack == EXTERNAL_STACK:
+            if self._external is None:
+                raise ComposeError("external servers are not configured")
+            try:
+                return self._external.services()
+            except ExternalError as exc:
+                raise ComposeError(str(exc)) from exc
         try:
             self._stacks.path(stack)  # managed stacks only
         except NotManaged:
@@ -101,7 +114,10 @@ class Discovery:
         """One broken stack never hides the others."""
         found: list[CandidateStatus] = []
         errors: list[StackError] = []
-        for stack in self._stacks.list():
+        names = self._stacks.list()
+        if self._external is not None and self._external.configured:
+            names.append(EXTERNAL_STACK)
+        for stack in names:
             try:
                 found += self.candidates(stack)
             except ComposeError as exc:
