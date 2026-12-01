@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import grp
 import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,7 +21,9 @@ from pathlib import Path
 class SharedAccess:
     group: str | None = None
     file_mode: int = 0o640
-    dir_mode: int = 0o2750
+    # No special bits: the admin web unit sets RestrictSUIDSGID=yes, which forbids chmod
+    # with setuid/setgid (EPERM). The group is applied explicitly, so setgid is not needed.
+    dir_mode: int = 0o750
 
     def gid(self) -> int | None:
         return grp.getgrnam(self.group).gr_gid if self.group else None
@@ -34,10 +37,23 @@ def file_perms(access: SharedAccess | None, default: int) -> tuple[int, int | No
 
 
 def prepare_dir(path: Path, access: SharedAccess | None) -> None:
-    """Create ``path`` if needed and apply the owner-only or shared directory mode."""
-    path.mkdir(exist_ok=True, mode=0o700)
-    if access is None or access.group is None:
-        os.chmod(path, 0o700)
-        return
-    os.chown(path, -1, access.gid() or -1)
-    os.chmod(path, access.dir_mode)
+    """Create ``path`` if needed and apply the owner-only or shared directory mode.
+
+    Only the permission bits are managed (never setuid/setgid), and nothing is changed
+    when it is already right.
+    """
+    shared = access is not None and access.group is not None
+    path.mkdir(exist_ok=True, mode=0o750 if shared else 0o700)
+    st = path.stat()
+    if shared:
+        assert access is not None
+        gid = access.gid()
+        if gid is not None and st.st_gid != gid:
+            os.chown(path, -1, gid)
+        wanted = access.dir_mode & 0o777
+    else:
+        wanted = 0o700
+    if stat.S_IMODE(st.st_mode) & 0o777 != wanted:
+        # chmod would drop a setgid bit inherited from the parent; that is fine, the group
+        # of everything we create inside is set explicitly.
+        os.chmod(path, wanted)
