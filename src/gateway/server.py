@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from src.client_auth.service import Actor, AuthService
 from src.mcp_catalog.snapshot import CatalogSnapshot
+from src.netutil import effective_client, in_networks
 
 from .accesslog import AccessLog, AccessLogError
 from .config import RESERVED_NAMES, GatewayConfig
@@ -228,6 +229,16 @@ class Gateway:
                 if origin is not None and origin.lower() not in cfg.allowed_origins:
                     self._reply(ctx, 403)
                     return gw.safe_log(ctx, "origin_rejected")
+                ip, https = effective_client(
+                    self.client_address[0],
+                    self.headers.get("X-Forwarded-For", ""),
+                    self.headers.get("X-Forwarded-Proto", ""),
+                    cfg.trusted_proxies,
+                )
+                if in_networks(ip, cfg.https_required_cidrs) and not https:
+                    # e.g. the LAN: bearer tokens must not cross it in clear text
+                    self._reply(ctx, 403)
+                    return gw.safe_log(ctx, "https_required")
                 path = urlsplit(self.path).path
                 if verb == "GET" and path == "/healthz":
                     return self._reply(ctx, 200, {"status": "ok"})
