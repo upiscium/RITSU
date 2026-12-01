@@ -147,7 +147,7 @@ def test_override_file_is_appended_after_the_active_compose(env: Any) -> None:
     dc, fake, d = env
     ov = d / ".ritsu" / "override.yml"
     ov.parent.mkdir(exist_ok=True)
-    ov.write_text("{}")
+    ov.write_text(json.dumps({"services": {"app": {"image": "sha256:" + "a" * 64}}}))
     dc.up("netbox", override_file=str(ov))
     assert f"-f {d}/compose.yml -f {d}/.ritsu/override.yml" in fake.calls()[-1]
 
@@ -293,3 +293,44 @@ def test_web_side_and_gateway_modules_cannot_execute_commands() -> None:
                 and node.value.id == "os"
             )
             assert not is_os_exec, f"{path.name} runs a command via os"
+
+
+def test_up_override_may_only_pin_images_by_id(env: Any) -> None:
+    dc, fake, d = env
+    ov = d / ".ritsu" / "override.yml"
+    ov.parent.mkdir(exist_ok=True)
+    good = {"services": {"app": {"image": "sha256:" + "b" * 64}}}
+    ov.write_text(json.dumps(good))
+    dc.up("netbox", override_file=str(ov))
+    ran = len(fake.calls())
+    bad_overrides: list[Any] = [
+        {"services": {"app": {"image": "sha256:" + "b" * 64, "privileged": True}}},
+        {"services": {"app": {"privileged": True}}},
+        {"services": {"app": {"image": "evil/image:latest"}}},
+        {"services": {"app": {"image": "sha256:short"}}},
+        {"services": {"--x": {"image": "sha256:" + "b" * 64}}},
+        {"services": {"app": {"image": "sha256:" + "b" * 64}}, "volumes": {}},
+        {"services": []},
+        ["not", "an", "object"],
+    ]
+    for bad in bad_overrides:
+        ov.write_text(json.dumps(bad))
+        with pytest.raises(HelperError):
+            dc.up("netbox", override_file=str(ov))
+    ov.write_text("not json")
+    with pytest.raises(HelperError):
+        dc.up("netbox", override_file=str(ov))
+    assert len(fake.calls()) == ran  # none of the rejected requests reached docker
+
+
+def test_up_refuses_a_config_that_violates_the_policy(env: Any) -> None:
+    dc, fake, _ = env
+    fake.cfg.write_text(
+        json.dumps({"services": {"app": {"image": "x", "privileged": True}}})
+    )
+    with pytest.raises(HelperError, match="policy: privileged"):
+        dc.up("netbox")
+    assert not any(c.endswith("up -d") for c in fake.calls())  # `up` was never run
+    fake.cfg.write_text(json.dumps(CONFIG))
+    dc.up("netbox")
+    assert fake.calls()[-1].endswith("up -d")

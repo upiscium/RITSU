@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from src.admin.editor import COMPOSE_NAMES, ComposeError
+from src.admin.policy import validate_compose
 from src.admin.stacks import ManagedStacks, NotManaged
 
 _SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
@@ -204,8 +205,53 @@ class DockerCompose:
                     name="override_file",
                 )
             )
-        cmd = self._base(d, files, None) + ["up", "-d"] + _services(services)
+        svcs = _services(services)
+        if override_file is not None:
+            _check_override(files[1])
+        # Defense in depth: the resolved config must pass the compose policy at apply time,
+        # even if the files were changed outside the editor.
+        cfg_out = self._run(
+            "config", d, self._base(d, files, None) + ["config", "--format", "json"]
+        )
+        try:
+            resolved = json.loads(cfg_out)
+        except ValueError:
+            raise HelperError("config returned invalid JSON") from None
+        violations = validate_compose(resolved, d)
+        if violations:
+            v = violations[0]
+            raise HelperError(f"policy: {v.rule} in service {v.service}")
+        cmd = self._base(d, files, None) + ["up", "-d"] + svcs
         return self._run("up", d, cmd)
+
+
+_IMAGE_ID_RE = re.compile(r"^(sha256:)?[0-9a-f]{12,64}$")
+
+
+def _check_override(path: str) -> None:
+    """The override may only pin service images by ID (used for rollback)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        raise HelperError("override file is not valid JSON") from None
+    services = data.get("services") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"services"}
+        or not isinstance(services, dict)
+    ):
+        raise HelperError("override may only contain services")
+    for name, body in services.items():
+        if (
+            not isinstance(name, str)
+            or not _SERVICE_RE.fullmatch(name)
+            or not isinstance(body, dict)
+            or set(body) != {"image"}
+            or not isinstance(body["image"], str)
+            or not _IMAGE_ID_RE.fullmatch(body["image"])
+        ):
+            raise HelperError("override may only pin images by ID")
 
 
 def _json_records(out: str) -> list[dict[str, Any]]:
