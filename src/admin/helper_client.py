@@ -87,3 +87,10 @@ class HelperClient:
         return self._call(
             "up", stack=stack, services=services, override_file=override_file
         )  # type: ignore[no-any-return]
+
+    def config_active(self, stack: str, *, interpolate: bool) -> dict[str, Any]:
+        """``docker compose config`` of the stack's active compose file."""
+        result = self._call("config", stack=stack, interpolate=interpolate)
+        if not isinstance(result, dict):
+            raise ComposeError("helper returned unexpected data")
+        return result
