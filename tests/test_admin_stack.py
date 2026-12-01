@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import stat
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from src.admin.policy import validate_compose
 from src.admin.stacks import ManagedStacks, NotManaged
 from src.admin.versions import VersionStore
 
-SECRET = "s3cr3t-value-123"
+SECRET = "dummy-" + secrets.token_hex(8)  # generated at runtime, not a real secret
 BASE_COMPOSE = {"services": {"app": {"image": "x", "volumes": ["./data:/data"]}}}
 
 
@@ -189,7 +190,7 @@ def test_successful_edit_versions_and_audit_without_values(env: Any) -> None:
     editor, _, d, events = env
     view = editor.view("netbox")
     assert dict(view.env_masked)["API_TOKEN"] == envfile.MASK
-    new_secret = "brand-new-secret-456"
+    new_secret = "dummy-" + secrets.token_hex(8)
     p = editor.propose("netbox", env_edits={"API_TOKEN": new_secret, "NAME": "nb2"})
     assert p.ok and p.changes.changed == ("API_TOKEN", "NAME")
     assert new_secret not in repr(p) and SECRET not in repr(p)  # AC-AD-02
