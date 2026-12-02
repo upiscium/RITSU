@@ -14,6 +14,8 @@ ExecStart=/opt/ritsu/current/.venv/bin/python -m src.admin.helper --config /etc/
 # Creates /run/ritsu (the socket directory). The gateway is not allowed in.
 RuntimeDirectory=ritsu
 RuntimeDirectoryMode=0750
+# Stopping the helper (e.g. while upgrading) must not remove the directory other units' sandboxes refer to.
+RuntimeDirectoryPreserve=yes
 # The docker CLI wants a writable home/config directory.
 StateDirectory=ritsu-helper
 Environment=HOME=/var/lib/ritsu-helper DOCKER_CONFIG=/var/lib/ritsu-helper/.docker
@@ -22,7 +24,7 @@ RestartSec=3
 
 ReadOnlyPaths=/etc/ritsu
 ReadWritePaths=/opt/stacks
-InaccessiblePaths=/var/lib/ritsu /var/log/ritsu
+InaccessiblePaths=-/var/lib/ritsu -/var/log/ritsu
 
 NoNewPrivileges=yes
 ProtectSystem=strict

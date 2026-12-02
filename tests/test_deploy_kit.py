@@ -51,7 +51,8 @@ def unit(name: str) -> dict[str, list[str]]:
 
 
 def words(values: list[str]) -> set[str]:
-    return {w for v in values for w in v.split()}
+    # "-" marks an optional path (systemd ignores it when it does not exist): drop it for comparisons
+    return {w.lstrip("-") for v in values for w in v.split()}
 
 
 def inside(path: str, roots: set[str]) -> bool:
@@ -378,3 +379,31 @@ def test_state_directories_are_only_traversable_and_the_docs_record_the_run() ->
         assert finding in deployment, finding
     acceptance = (ROOT / "docs" / "ACCEPTANCE.md").read_text()
     assert "実施記録" in acceptance and "B6b" in acceptance
+
+
+def test_boot_order_and_optional_paths_so_a_missing_path_cannot_stop_a_unit() -> None:
+    """Found on the acceptance VM at boot: the gateway failed with status 226/NAMESPACE because
+    /run/ritsu (created by the helper's unit) did not exist yet when it started."""
+    for name in ("gateway", "admin-web", "admin-helper"):
+        u = unit(f"ritsu-{name}.service")
+        for entry in " ".join(u["InaccessiblePaths"]).split():
+            assert entry.startswith("-"), f"{name}: {entry} must be optional (prefix -)"
+    gw, admin, helper = (
+        unit(f"ritsu-{n}.service") for n in ("gateway", "admin-web", "admin-helper")
+    )
+    assert "ritsu-admin-helper.service" in words(gw["After"])  # ordering only...
+    assert (
+        "Requires" not in gw and "BindsTo" not in gw
+    )  # ...the gateway never depends on the helper
+    assert "tailscaled.service" in words(admin["After"])  # it binds the tailnet address
+    assert helper["RuntimeDirectoryPreserve"] == ["yes"]
+    tmpfiles = {
+        ln.split()[1]: ln.split()
+        for ln in (DEPLOY / "tmpfiles.d" / "ritsu.conf").read_text().splitlines()
+        if ln and not ln.startswith("#")
+    }
+    assert tmpfiles["/run/ritsu"][2:5] == ["0750", "ritsu-helper", "ritsu-helper"]
+    assert (
+        "restart: unless-stopped"
+        in (DEPLOY / "acceptance/mock-mcp/compose.yml").read_text()
+    )
