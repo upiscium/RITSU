@@ -1,7 +1,7 @@
 # 受入確認手順（専用VM）
 
-Status: **未実施**。専用VMの作成・配置の承認後に、`docs/DEPLOYMENT.md` の手順で構築してから実施する。
-各項目の結果（PASS/FAIL、実際の出力、日時）は末尾の記録表に残す。FAIL は握りつぶさず、Issueに起票する。
+Status: **テストVM（Debian 13）で A・B・C を実施済み**（2026-12-01。結果は末尾の「実施記録」）。**未実施: A5・C13 のtailnet側、D（実MCP）、E（復旧演習）。**
+各項目の結果は末尾の記録に残す。FAIL は握りつぶさず、原因と対処を書く。
 
 用意するもの: `deploy/acceptance/mock-mcp/`（模擬MCP。`/opt/stacks/acceptance-mock` にコピーし、`.env.example` を
 `.env` にして `managed_stacks` へ追加）、クライアント（LAN上の端末と、tailnet上の端末）、実MCP（NetBox MCP / Obsidian MCP。
@@ -11,7 +11,7 @@ Status: **未実施**。専用VMの作成・配置の承認後に、`docs/DEPLOY
 
 | # | AC | 手順 | 期待 |
 |---|---|---|---|
-| A1 | AC-AD-05 | `sudo -u ritsu-gw docker ps`、`sudo -u ritsu-admin docker ps`、`sudo -u ritsu-gw ls /opt/stacks`、`sudo -u ritsu-gw test -r /run/ritsu/helper.sock` | いずれも権限エラー。`ps -eo user,args | grep docker` に `ritsu-helper` 以外の docker プロセスがない |
+| A1 | AC-AD-05 | `sudo -u ritsu-gw docker ps`、`sudo -u ritsu-admin docker ps`、`sudo -u ritsu-gw ls /opt/stacks`、`sudo -u ritsu-gw test -r /run/ritsu/helper.sock`。さらに**ユニットのサンドボックスの中**（`nsenter --target $(systemctl show -p MainPID --value <unit>) --mount ...`）で、ヘルパーから `/var/lib/ritsu`、ゲートウェイから `/opt/stacks` と `/var/lib/ritsu/admin`、管理Webから `/var/log/ritsu/gateway` が見えないこと、**rootでも** `docker.sock` に接続できないこと（`sudo` で試すのはサンドボックスの外なので、効果の確認にならない。`InaccessiblePaths` は接続不能なソケット状のノードで覆うため `test -S` は真になる） | いずれも権限エラー／接続拒否。`ps -eo user,args | grep docker` に `ritsu-helper` 以外の docker プロセスがない |
 | A2 | #25 §0 | 管理Webで `.env` を1回編集して適用後、`stat` で `/opt/stacks/acceptance-mock/{compose.yml,.env}`、`/var/lib/ritsu/auth/auth.sqlite3`、`/var/lib/ritsu/state/*.json` を確認 | スタックのファイルは `ritsu-admin:ritsu-helper` 0640、認証DBとカタログは `ritsu-admin:ritsu-read` 0640。`.ritsu/versions` は 0700 |
 | A3 | #25 §0-4 | `sudo -u ritsu-gw sqlite3 /var/lib/ritsu/auth/auth.sqlite3 'select count(*) from clients'` と、同じユーザーでの `insert` | 読み取りは成功、書き込みは失敗。ゲートウェイは起動し続ける |
 | A4 | AC-HOST-02 | `curl -H 'Host: evil.example' http://127.0.0.1:8080/healthz`、管理Webにも同様 | 421 |
@@ -27,8 +27,9 @@ Status: **未実施**。専用VMの作成・配置の承認後に、`docs/DEPLOY
 | B3 | AC-AD-03 | 壊れたcomposeを保存 | 検証で止まり、`docker ps` のコンテナIDと稼働時間が変わらない。ファイルは元のまま |
 | B4 | ポリシー | composeに `privileged: true`、ホストパスのbindマウント、`/var/run/docker.sock` のマウントを追加 | それぞれ拒否される |
 | B5 | AC-AD-06 | `.env` の `MOCK_TOOLS_VERSION=2` を適用 → アップデート | `ok`。カタログ差分に `extra_tool` の追加と `echo` の変更。新規・変更ツールは未公開 |
-| B6 | AC-AD-04 | `MOCK_HEALTH=fail` を適用 → アップデート | `rolled_back`（reason `unhealthy`）。旧イメージが稼働、`.ritsu/override.yml` は削除済み、監査に `update_rolled_back`。**この時の `docker compose images/ps --format json` の実際の出力（フィールド名・ID形式）を記録する** |
-| B7 | 未検証の前提 | B6 の `rollback_up` で、イメージID固定の `image:` が使われること。`build:` のサービスでビルドが再要求されないこと | 要求されない。されるなら記録して設計へ |
+| B6 | AC-AD-04 | **新しいイメージが壊れている**状況を作る（スタックの `server.py` の `/health` を常に500にして、アップデートでビルドさせる。`.env` ではなくイメージが原因であること） → アップデート | `rolled_back`（reason `unhealthy`）。**旧イメージIDで**稼働・健全、`.ritsu/override.yml` は削除済み、監査に `update_rolled_back` |
+| B6b | 設計の限界 | `MOCK_HEALTH=fail`（**設定**が原因）を適用 → アップデート | `rollback_failed`（イメージを戻しても `.env` が壊れたまま）。復旧は、編集画面で以前のバージョンへロールバック → アップデート |
+| B7 | 前提の確認 | B6 のロールバックで、イメージID固定の `image:` が使われること。`build:` のサービスで再ビルドされないこと。`docker compose ps/images --format json` のフィールド | 使われる／再ビルドされない。フィールドは `Service` `State` `Health` `Name` `ExitCode`、`ID`（完全な sha256）`ContainerName` |
 | B8 | 排他 | アップデート実行中に編集の適用、編集中のアップデート | 409。どちらも壊れない |
 
 ## C. カタログ・クライアント・ゲートウェイ
@@ -37,13 +38,13 @@ Status: **未実施**。専用VMの作成・配置の承認後に、`docs/DEPLOY
 |---|---|---|---|
 | C1 | AC-CAT-01 | 管理Webで `acceptance-mock` を登録 | ツール3つ。`write_value` は WRITE（未宣言） |
 | C2 | AC-CAT-02 | 存在しない上流（外部サーバ定義に誤ったアドレス）の登録 | 理由付きで失敗。登録されない |
-| C3 | AC-CAT-04 | `/var/lib/ritsu/state/catalog.json` を削除 → 再取得 | 同じHash（`show`/画面）で再構築される |
+| C3 | AC-CAT-04 | `/var/lib/ritsu/state/catalog.json` を削除 → 管理画面で「Rebuild」（再取得） | 同じ内容Hashで再構築され、承認済みのクライアントは再承認なしで復旧する（承認は認証DBにあり、Hashで照合）。削除中はゲートウェイが当該サーバを404にする |
 | C4 | AC-MCP-01 | 未承認のまま、クライアントからの `tools/list` | 空（公開承認されたものだけが見える） |
 | C5 | AC-CL-01, AC-CL-03 | クライアント作成、トークン発行（画面に1度だけ表示）。以後の画面・`strings auth.sqlite3`・各ログを、トークン文字列で grep | 発行画面以外のどこにもない。トークンで接続できる |
 | C6 | AC-GW-06 | `echo` / `read_value` を公開承認し、クライアントに `*` allow と `read_value` deny を設定。`tools/list` と `tools/call`（`echo`、`read_value`、`write_value`、存在しない名前） | `echo` のみ可。他は拒否（理由コード付き）、上流に届かない（上流のアクセスログで確認） |
 | C7 | AC-GW-02, AC-CL-02 | トークンなし、不正なトークン、失効直後のトークン | 401。失効は再起動なしで即時 |
 | C8 | AC-GW-04 | 未登録のサーバ名、予約名 | 404。上流には何も飛ばない |
-| C9 | AC-GW-03 | 模擬MCPのコンテナを停止して、実MCP（外部サーバ）の `tools/call` を実行 | 実MCPは成功。模擬MCPは 502。状態画面に上流の失敗が出る |
+| C9 | AC-GW-03 | 一方の模擬MCPのコンテナを停止して、もう一方（外部サーバとして登録した第2の模擬MCP）の `tools/call` を実行。停止中の上流に対して**拒否される呼び出し**も実行 | もう一方は成功。停止した方は 502。拒否される呼び出しは、規則による拒否（-32001）で、502にならない（上流へ接続しにいっていない）。状態画面に上流の失敗が出る |
 | C10 | AC-GW-05 | 上記の呼び出し後のアクセスログ（`/var/log/ritsu/gateway`） | 誰が・いつ・どのサーバ/ツールを・成否で追える。引数・結果・トークンが含まれない |
 | C11 | 設計（カタログから返す） | 承認後に `MOCK_TOOLS_VERSION=2` を適用して**再取得せず**に `tools/list` | 承認時の定義のまま（上流の変更は届かない）。再取得すると `echo` は未公開に戻る |
 | C12 | #22 状態 | ゲートウェイを停止して管理Webの状態画面を見る | `STALE` または `unavailable` |
@@ -65,9 +66,19 @@ Status: **未実施**。専用VMの作成・配置の承認後に、`docs/DEPLOY
 3. 確認: `PRAGMA integrity_check` が `ok`／既存のトークンで認証できる／規則と公開承認が戻っている／管理者がログインできる／カタログは再取得で再構築できる。
 4. 稼働中に取ったバックアップが不整合だった場合は、方式を見直して再実施する。
 
-## 記録表
+## 実施記録（テストVM、2026-12-01。ビルドは `main` + 本PRの修正）
 
-| # | 日時 | 結果 | 実際の出力・メモ |
-|---|---|---|---|
-| A1 | | | |
-| （以下同様） | | | |
+構成: Debian 13、2 vCPU / 4GB、`docs/DEPLOYMENT.md` の手順（`deploy/` のキット）。LAN上の端末から、ローカルTLSプロキシ経由（証明書は
+プロキシ自身のCAで**検証**）で管理Webとゲートウェイを操作。模擬MCPが2つ（1つはスタック、もう1つは外部サーバとして登録）。
+
+| 区分 | 結果 | 備考 |
+|---|---|---|
+| A（分離・ホスト） | 30/30 | A1 の `docker.sock` の確認は、最初は検査の設計の誤りで失敗（ソケット状のノードなので `test -S` は真）。「接続できるか」で確認し直して合格（root でも接続拒否、サンドボックス外のrootは接続できる対照つき）。**`/opt/stacks` が 0755 だと `ritsu-gw` にスタックの名前が見えた**（中身は 2750 で守られている）ため、0711（通過のみ）に変更して合格。A4 の許可外Hostは、プロキシ経由では証明書が無くTLSの段階で拒否された（HTTP 421より強い拒否） |
+| B1〜B4（一覧・秘密・検証・ポリシー） | 20/20 | 実際の `docker compose config` でポリシー違反（privileged / スタック外bind / docker.sock / host network / cap_add）を拒否。秘密値はUI・監査・ジャーナルのどこにも無い |
+| B5〜B8（更新・ロールバック・排他） | 17/19 | 失敗の2件は検査の誤り: B5「イメージIDが変わる」は環境変数だけの変更では変わらない（更新自体は成功し、カタログ差分で反映を確認）。B6「監査」は、ワイルドカードを一般ユーザーが展開できなかった（直接確認し、`update_*` の各イベントを操作者付きで確認） |
+| C1〜C6（登録・承認・トークン・規則） | 22/22 | 承認前は何も見えず、承認＋許可規則で初めて見える。deny優先。トークンはDB・状態・ログ・ジャーナルのどこにも無い |
+| C7〜C10（失効・404・アクセスログ・障害分離） | 25/25 | 失効は同じセッションでも即時。アクセスログに引数・トークンなし |
+| C11・C3・C12 | 6/7 | **C3 の管理画面での再構築は失敗（修正済み）**: カタログ削除後、UIから戻せなかった。ライブラリでの再構築は、同一Hashで成功し、クライアントは再承認なしで復旧 |
+| 未実施 | ― | A5・C13のtailnet側（VMのtailnet参加とACL変更が必要）、D（実MCP）、E（復旧演習） |
+
+実施中に見つかり、修正した問題は `docs/DEPLOYMENT.md` の「実機で分かったこと」に列挙している。

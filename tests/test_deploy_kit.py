@@ -205,15 +205,19 @@ def test_every_configured_path_is_covered_by_its_unit_and_by_tmpfiles(
 def test_firewall_and_proxy_examples_match_the_ports_in_the_configs() -> None:
     nft = (DEPLOY / "nftables" / "ritsu.nft.example").read_text()
     assert "policy drop" in nft
-    rules: dict[int, str] = {}
+    # Found on the acceptance VM: `ip saddr { @lan, @tailnet }` is a syntax error in nft (a set
+    # cannot be referenced inside an anonymous set), and the file must be re-loadable.
+    assert "{ @" not in nft and ", @" not in nft
+    assert "\ndelete table inet ritsu\n" in nft
+    rules: dict[int, list[str]] = {}
     for line in nft.splitlines():
-        m = re.search(r"tcp dport (\d+)\s+ip saddr (.+?) accept", line)
+        m = re.search(r"tcp dport (\d+)\s+ip saddr (\S+) accept", line)
         if m:
-            rules[int(m.group(1))] = m.group(2).strip()
+            rules.setdefault(int(m.group(1)), []).append(m.group(2))
     assert set(rules) == {22, 443, 8080, 8443}  # nothing else is opened
     # the LAN's only way in to the gateway/admin web is the TLS proxy on 443
-    assert rules[8080] == "@tailnet" and rules[8443] == "@tailnet"
-    assert "@lan" in rules[443] and rules[22] == "@lan"
+    assert rules[8080] == ["@tailnet"] and rules[8443] == ["@tailnet"]
+    assert sorted(rules[443]) == ["@lan", "@tailnet"] and rules[22] == ["@lan"]
     proxy = (DEPLOY / "proxy" / "Caddyfile.example").read_text()
     assert (
         "reverse_proxy 127.0.0.1:8080" in proxy
@@ -317,7 +321,11 @@ def test_acceptance_stack_passes_its_own_rules() -> None:
         )
     )
     assert parse_candidate("acceptance-mock", "mock", labels) is not None
-    assert "USER nobody" in (DEPLOY / "acceptance/mock-mcp/Dockerfile").read_text()
+    dockerfile = (DEPLOY / "acceptance/mock-mcp/Dockerfile").read_text()
+    # the stack files are 0640 (group-readable for the helper); COPY keeps that mode, so the
+    # non-root user in the image could not read the script (found on the acceptance VM)
+    assert "COPY --chmod=0644 server.py" in dockerfile
+    assert "USER nobody" in dockerfile
     env = (DEPLOY / "acceptance/mock-mcp/.env.example").read_text()
     assert (
         "API_TOKEN=" in env and "MOCK_HEALTH=ok" in env
@@ -346,4 +354,27 @@ def test_the_acceptance_procedure_covers_the_acceptance_criteria() -> None:
     missing = [ac for ac in wanted if ac not in doc]
     assert not missing, missing
     deployment = (ROOT / "docs" / "DEPLOYMENT.md").read_text()
-    assert "未検証の前提" in deployment and "PVE" in deployment
+    assert "まだ確かめていないこと" in deployment and "PVE" in deployment
+
+
+def test_state_directories_are_only_traversable_and_the_docs_record_the_run() -> None:
+    tmpfiles = {
+        ln.split()[1]: ln.split()
+        for ln in (DEPLOY / "tmpfiles.d" / "ritsu.conf").read_text().splitlines()
+        if ln and not ln.startswith("#")
+    }
+    # others may traverse /var/lib/ritsu (the gateway reaches its state through it) but not list it
+    assert tmpfiles["/var/lib/ritsu"][2] == "0711"
+    assert (
+        tmpfiles["/opt/stacks"][2] == "0711"
+    )  # the stacks' names are not listed to the gateway user
+    deployment = (ROOT / "docs" / "DEPLOYMENT.md").read_text()
+    for finding in (
+        "RestrictSUIDSGID",
+        "install -D",
+        "docker-compose",
+        "rollback_failed",
+    ):
+        assert finding in deployment, finding
+    acceptance = (ROOT / "docs" / "ACCEPTANCE.md").read_text()
+    assert "実施記録" in acceptance and "B6b" in acceptance

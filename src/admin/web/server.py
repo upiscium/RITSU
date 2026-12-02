@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from src.admin.audit import AuditError
+from src.diag import log_internal_error
 from src.netutil import effective_client
 
 from .auth import CredentialStore, SessionStore, Throttle
@@ -207,7 +208,8 @@ class AdminWeb:
                     self._dispatch(*gate)
                 except (BrokenPipeError, ConnectionResetError):
                     return
-                except Exception:  # noqa: BLE001  last resort: never leak internals
+                except Exception as exc:  # noqa: BLE001  last resort: never leak internals
+                    log_internal_error("admin", exc)
                     self._send(500, _page("Error", "<p>internal error</p>"))
 
             def _session(self, ip: str) -> tuple[str, Any] | None:

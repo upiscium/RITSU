@@ -86,12 +86,12 @@ def test_shared_access_makes_exactly_the_helper_files_group_readable(
     editor.apply(editor.propose("netbox", env_edits={"NAME": "y"}), "admin")
     # what the helper sees while validating: readable candidate files in a traversable dir
     c_mode, c_gid, e_mode, dir_mode = runner.seen[0]
-    assert (c_mode, e_mode, c_gid, dir_mode) == (0o640, 0o640, GID, 0o2750)
+    assert (c_mode, e_mode, c_gid, dir_mode) == (0o640, 0o640, GID, 0o750)
     # the active files the helper runs `docker compose` against
     for f in (d / "compose.yml", d / ".env"):
         assert mode(f) == 0o640 and f.stat().st_gid == GID
     # ...and the metadata directory kept its shared mode (the version store must not reset it)
-    assert mode(d / ".ritsu") == 0o2750 and (d / ".ritsu").stat().st_gid == GID
+    assert mode(d / ".ritsu") == 0o750 and (d / ".ritsu").stat().st_gid == GID
     # but nothing else is shared: versions (they hold old secrets) and the lock stay owner-only
     versions = d / ".ritsu" / "versions"
     assert mode(versions) == 0o700
@@ -105,7 +105,7 @@ def test_rollback_keeps_the_shared_modes(stack: Any) -> None:
     editor = StackEditor(stacks, Runner(), shared=SharedAccess(group=GROUP))  # type: ignore[arg-type]
     v1 = editor.apply(editor.propose("netbox", env_edits={"NAME": "changed"}), "admin")
     editor.rollback("netbox", v1, "admin")
-    assert mode(d / ".env") == 0o640 and mode(d / ".ritsu") == 0o2750
+    assert mode(d / ".env") == 0o640 and mode(d / ".ritsu") == 0o750
 
 
 class Ops:
@@ -161,7 +161,7 @@ def test_rollback_override_is_readable_by_the_helper_group(stack: Any) -> None:
         sleep=lambda s: None,
     )
     assert updater.update("netbox", "admin").status == "rolled_back"
-    assert ops.override_seen == (0o640, GID, 0o2750)
+    assert ops.override_seen == (0o640, GID, 0o750)
     assert not (d / ".ritsu" / "override.yml").exists()
 
 
@@ -276,3 +276,44 @@ def test_a_refused_peer_always_learns_why(helper_env: Any) -> None:
         srv.shutdown()
         srv.server_close()
         shutil.rmtree(short, ignore_errors=True)
+
+
+def test_the_directory_helper_never_asks_for_setuid_or_setgid_bits(
+    stack: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The admin web unit sets RestrictSUIDSGID=yes: a chmod with a setgid/setuid bit is refused
+    with EPERM there (found on the acceptance VM). Nothing in the editor/updater may ask for one."""
+    d, stacks = stack
+    real = os.chmod
+
+    def strict_chmod(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        if mode & 0o7000:
+            raise PermissionError(1, "Operation not permitted", str(path))
+        real(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", strict_chmod)
+    shared = SharedAccess(group=GROUP)
+    editor = StackEditor(stacks, Runner(), shared=shared)  # type: ignore[arg-type]
+    v1 = editor.apply(editor.propose("netbox", env_edits={"NAME": "a"}), "admin")
+    editor.rollback("netbox", v1, "admin")
+    ops = Ops(d)
+    Updater(  # type: ignore[arg-type]
+        stacks, ops, lambda s: {}, shared=shared, health_timeout=0, sleep=lambda s: None
+    ).update("netbox", "admin")
+
+
+def test_prepare_dir_is_idempotent_and_repairs_a_wrong_mode(tmp_path: Path) -> None:
+    from src.admin.perms import prepare_dir
+
+    shared = SharedAccess(group=GROUP)
+    d = tmp_path / "meta"
+    prepare_dir(d, shared)
+    assert mode(d) == 0o750 and d.stat().st_gid == GID
+    before = d.stat().st_ctime_ns
+    prepare_dir(d, shared)
+    assert d.stat().st_ctime_ns == before  # nothing was touched the second time
+    os.chmod(d, 0o700)  # e.g. created earlier by a run without sharing
+    prepare_dir(d, shared)
+    assert mode(d) == 0o750
+    prepare_dir(tmp_path / "private", None)
+    assert mode(tmp_path / "private") == 0o700

@@ -17,6 +17,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from src.client_auth.service import Actor, AuthService
+from src.diag import log_internal_error
 from src.mcp_catalog.snapshot import CatalogSnapshot
 from src.netutil import effective_client, in_networks
 
@@ -213,7 +214,8 @@ class Gateway:
                     self._route(verb, ctx)
                 except (BrokenPipeError, ConnectionResetError):
                     return
-                except Exception:  # noqa: BLE001  last resort: deny, never leak internals
+                except Exception as exc:  # noqa: BLE001  last resort: deny, never leak internals
+                    log_internal_error("gateway", exc)
                     if ctx.status is None:
                         self._error(ctx, 500, None, -32603, "internal error")
                     gw.safe_log(ctx, "internal_error")

@@ -1,7 +1,7 @@
 # RITSU 配置手順（専用VM）
 
-Status: **未実施・未検証**（このリポジトリ内の `deploy/` は、専用VMの受入環境で初めて実行される。
-書かれている前提のうち実機で確かめていないものは、末尾の「未検証の前提」に列挙している）
+Status: **テストVM（Debian 13）で一度実施・検証済み**（結果は `docs/ACCEPTANCE.md` の実施記録と、末尾の「実機で分かったこと」）。
+本番相当のVM・tailnet・実MCPでの確認は未実施で、末尾の「まだ確かめていないこと」に列挙している
 
 運用値（ホスト名・アドレス・ACLタグ・ノード名）はここに書かない。`deploy/` 内の `<...>` を置き換える。
 VMの作成・ACL変更・デプロイは、別途Human承認を取ってから実施する（#25）。
@@ -30,15 +30,20 @@ VMの作成・ACL変更・デプロイは、別途Human承認を取ってから�
 
 ## 手順
 
-1. **ユーザーとディレクトリ**
+0. **前提パッケージ**（Debian 13）: `apt-get install qemu-guest-agent docker.io docker-compose nftables caddy git curl ca-certificates python3-venv python3-pip`。
+   Composeは `docker-compose-v2` ではなく **`docker-compose`**（2.26.x。`docker compose` として使える）。`uv` はDebianに無いので
+   `python3 -m venv /opt/uv-venv && /opt/uv-venv/bin/pip install uv==<固定版>` で入れる。`nft` は `/usr/sbin` にある（一般ユーザーのPATHにはない）。
+1. **ユーザーとディレクトリ**（`/etc/sysusers.d` が無いイメージがあるため `install -D`）
    ```sh
-   install -m 0644 deploy/sysusers.d/ritsu.conf /etc/sysusers.d/ && systemd-sysusers
-   install -m 0644 deploy/tmpfiles.d/ritsu.conf /etc/tmpfiles.d/ && systemd-tmpfiles --create
+   install -D -m 0644 deploy/sysusers.d/ritsu.conf /etc/sysusers.d/ritsu.conf && systemd-sysusers
+   install -D -m 0644 deploy/tmpfiles.d/ritsu.conf /etc/tmpfiles.d/ritsu.conf && systemd-tmpfiles --create
    ```
+   **`/opt/stacks` 自体は 0711 root:root のまま**にする（通過のみ。スタックのディレクトリだけを 2750 にする。`find /opt/stacks -type d -exec chmod` は
+   ルートまで変えてしまう）。
 2. **コード**（root所有、読み取り専用）
    ```sh
    git clone <repository> /opt/ritsu/releases/<tag> && cd /opt/ritsu/releases/<tag> && git checkout <tag>
-   uv sync --locked          # .venv を作る。サービスユーザーは書き換えられない
+   UV_PYTHON_PREFERENCE=only-system uv sync --locked --no-dev   # .venv を作る（システムのPythonを使い、開発用依存は入れない）。サービスユーザーは書き換えられない
    ln -sfn /opt/ritsu/releases/<tag> /opt/ritsu/current
    ```
 3. **設定**: `deploy/config/*.example` を `/etc/ritsu/` にコピーして `<...>` を埋める。所有者は
@@ -49,8 +54,10 @@ VMの作成・ACL変更・デプロイは、別途Human承認を取ってから�
    read -rs RITSU_PW && printf '%s\n' "$RITSU_PW" | sudo -u ritsu-admin \
      /opt/ritsu/current/.venv/bin/python -m src.admin.web --config /etc/ritsu/admin-web.toml set-password admin; unset RITSU_PW
    ```
-5. **ファイアウォール**: `deploy/nftables/ritsu.nft.example` を埋めて `nft -c -f` で検査してから適用。
-6. **TLSプロキシ**: `deploy/proxy/Caddyfile.example`（一例）。証明書は既存の運用（DNS-01）に合わせる。
+5. **ファイアウォール**: `deploy/nftables/ritsu.nft.example` を埋めて `nft -c -f` で検査してから適用。**自分が締め出されないよう、
+   適用時に自動解除のタイマーを仕掛ける**（`systemd-run --on-active=300 nft delete table inet ritsu`）。新しいSSH接続で到達を確認してから
+   タイマーを止め、`/etc/nftables.conf` に `include` して `systemctl enable nftables`。
+6. **TLSプロキシ**: `deploy/proxy/Caddyfile.example`（一例）。証明書は既存の運用（DNS-01）に合わせる（公開DNSの無い受入環境では `tls internal`）。
    プロキシは `127.0.0.1` から接続すること（`trusted_proxies` と一致させる）。
 7. **サービス**: `deploy/systemd/*.service` を `/etc/systemd/system/` へ置き、
    `systemctl enable --now ritsu-admin-helper ritsu-admin-web ritsu-gateway`。
@@ -70,13 +77,31 @@ VMごと、PVE側で取得する（アプリ側のバックアップ機構は持
 新しいタグを `/opt/ritsu/releases/<tag>` に展開して `uv sync --locked`、`current` を張り替え、
 `systemctl restart ritsu-admin-helper ritsu-admin-web ritsu-gateway`（この順）。戻すときは `current` を戻す。
 
-## 未検証の前提（受入環境で確認する）
+## 実機で分かったこと（テストVMでの受入確認。2026-12）
 
-- 3つのユニットの堅牢化オプション（`ProtectSystem=strict`、`InaccessiblePaths`、`RestrictAddressFamilies`、
-  `SystemCallFilter` 等）の組み合わせでdocker CLIが動くこと。動かない場合は、緩める箇所と理由を記録する
-- `docker compose images / ps --format json` のフィールド名（`ContainerName`、`ID`、`Service`、`Name`、`Health`）と、
-  イメージIDを固定した `image:` が実際にロールバックに使えること、`build:` のサービスでの挙動
-- 管理Webが `ritsu-helper` グループで chown できること（`m ritsu-admin ritsu-helper`）、
-  ゲートウェイが `ritsu-read` 経由で認証DBを読み取り専用で開けること、setgidディレクトリの継承
-- ローカルTLSプロキシ経由で、LANからのHTTPSが `X-Forwarded-*` を信頼する設定で通ること
-- 上流（NetBox MCP / Obsidian MCP）が、RITSU VMからの接続先を許可していること（Host検証。#22）
+確認できた前提:
+- `docker compose ps --format json` は1行1オブジェクト（NDJSON）で `Service` / `State` / `Health` / `Name` / `ExitCode` を持つ。`images --format json` は配列で、`ID`（完全な `sha256:…`）と `ContainerName` を持つ。実装の想定と一致
+- **イメージIDを固定した `image:` はロールバックに使える**。`build:` のサービスでも再ビルドされず、旧イメージで起動する
+- 3つのユニットの堅牢化（`ProtectSystem=strict`、`InaccessiblePaths`、`RestrictAddressFamilies`、`SystemCallFilter` 等）と、ヘルパー経由のdocker CLIは両立した
+- `InaccessiblePaths` の中では、**rootでも** `docker.sock` に接続できない（パスは接続不能なソケット状のノードで覆われるため、`test -S` は真になる）
+- 管理Webは `ritsu-helper` グループへchownでき、ゲートウェイは `ritsu-read` 経由で認証DBを読み取り専用で開ける。LANからのHTTPSはローカルTLSプロキシ越しに通る
+
+実機で見つかり、修正した問題:
+- 手順の不備: `/etc/sysusers.d` が無い、`docker-compose-v2` というパッケージは無い、`uv` が無い、nftablesの例が構文エラー（集合を匿名集合の中で参照）
+- **`RestrictSUIDSGID=yes` は `chmod` でのsetgid設定を拒否する**（EPERM）。ディレクトリのモードにsetgidを含めていたため、編集もアップデートも500になった。特殊ビットを要求しない実装に変更
+- **ヘルスチェックの誤判定**: `Health` は、ヘルスチェックの無いコンテナと、起動直後のコンテナの両方で空。最初の1回の観測で成功としていたため、起動直後に落ちるコンテナを「健全」と報告した。**連続した複数回の観測**を要求するよう変更
+- 予期しない例外で、画面は汎用の500を返すだけで、ジャーナルに何も出なかった。種類と発生箇所を出力する（メッセージは既定で出さない。`RITSU_LOG_EXCEPTION_MESSAGES=1` で有効）
+- カタログ（キャッシュ）を失うと、管理画面からは復旧できなかった。登録済みのサーバに「再構築」を出す
+- `/opt/stacks` と `/var/lib/ritsu` が 0755 だと、他のユーザー（ゲートウェイ）に、中のディレクトリの名前が見えた。0711（通過のみ）にした
+- 模擬MCPのDockerfileが、`USER nobody` で、権限0640のままコピーされたスクリプトを読めなかった（`COPY --chmod=0644`）
+
+設計上の限界（要判断。#25 に記録）:
+- **アップデートのロールバックはイメージだけを戻す。** 設定（`.env` / compose）が原因の失敗は、イメージを戻しても直らず `rollback_failed` になる。
+  復旧は、編集画面のバージョンへのロールバック→アップデート。
+
+## まだ確かめていないこと
+
+- tailnet経路（VMのtailnet参加とACL変更が必要）。ACCEPTANCE の A5・C13 のtailnet側
+- 実MCP（NetBox MCP / Obsidian MCP）との同等性（D）。上流が、RITSU VMからの接続先を許可していること（Host検証。#22）
+- PVEのバックアップからの復旧演習（E）と、バックアップ方式（停止 / スナップショット / freeze）の選択。ゲストエージェントは導入・応答確認済み
+- 長時間の運用（セッションの上限、ログのローテーション、メモリ）

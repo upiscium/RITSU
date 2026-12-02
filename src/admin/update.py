@@ -29,6 +29,8 @@ from .stacks import ManagedStacks
 
 AUDIT_FIELDS = frozenset({"event", "stack", "services", "actor", "result", "reason"})
 _IMAGE_ID_RE = re.compile(r"^(sha256:)?[0-9a-f]{12,64}$")
+# A container in one of these states will not become healthy by waiting.
+_BAD_STATES = ("exited", "dead", "restarting", "removing")
 
 OK = "ok"
 FAILED = "failed"  # nothing was changed
@@ -115,6 +117,7 @@ class Updater:
         pending_tools: Callable[[str], list[str]] | None = None,
         health_timeout: float = 120.0,
         health_interval: float = 2.0,
+        stable_polls: int = 3,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         shared: SharedAccess | None = None,
@@ -127,6 +130,7 @@ class Updater:
         self._pending = pending_tools
         self._timeout = health_timeout
         self._interval = health_interval
+        self._stable_polls = max(1, stable_polls)
         self._clock = clock
         self._sleep = sleep
 
@@ -152,7 +156,15 @@ class Updater:
         return out
 
     def _healthy(self, stack: str, services: list[str] | None) -> tuple[bool, str]:
+        """Healthy only after several CONSECUTIVE good observations.
+
+        ``Health`` is empty both for a container without a healthcheck and for one that
+        has just started, so a single good-looking poll proves nothing: on the acceptance
+        VM a container that crashed milliseconds after start was reported healthy by
+        the first poll. A crash inside the observation window is caught instead.
+        """
         deadline = self._clock() + self._timeout
+        streak = 0
         while True:
             rows = [
                 r
@@ -162,7 +174,7 @@ class Updater:
             if not rows:
                 return False, "no_containers"
             if any(
-                r.get("State") in ("exited", "dead") or r.get("Health") == "unhealthy"
+                r.get("State") in _BAD_STATES or r.get("Health") == "unhealthy"
                 for r in rows
             ):
                 return False, "unhealthy"
@@ -170,9 +182,13 @@ class Updater:
                 r.get("State") == "running" and r.get("Health") in (None, "", "healthy")
                 for r in rows
             ):
-                return True, ""
-            if self._clock() >= deadline:
-                return False, "health_timeout"
+                streak += 1
+                if streak >= self._stable_polls:
+                    return True, ""
+            else:
+                streak = 0  # e.g. still "starting"
+                if self._clock() >= deadline:
+                    return False, "health_timeout"
             self._sleep(self._interval)
 
     def _rollback(
