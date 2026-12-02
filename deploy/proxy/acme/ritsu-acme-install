@@ -1,0 +1,19 @@
+#!/bin/sh
+# Install acme.sh (pinned release) for the TLS proxy's certificates. Run once, as root.
+# acme.sh keeps its state, including DNS API credentials, in /var/lib/acme (root only).
+set -eu
+VERSION=${ACME_SH_VERSION:-3.1.7}
+[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+if [ ! -d /opt/acme.sh/.git ]; then
+  git clone --quiet --depth 1 --branch "$VERSION" https://github.com/acmesh-official/acme.sh.git /opt/acme.sh
+fi
+install -d -m 0700 /var/lib/acme
+install -d -o root -g caddy -m 0750 /etc/caddy/certs
+(cd /opt/acme.sh && ./acme.sh --install --home /var/lib/acme --no-cron --no-profile >/dev/null)
+/var/lib/acme/acme.sh --home /var/lib/acme --set-default-ca --server letsencrypt >/dev/null
+install -m 0755 "$(dirname "$0")/ritsu-acme-issue" /usr/local/sbin/ritsu-acme-issue
+install -m 0644 "$(dirname "$0")/ritsu-acme-renew.service" "$(dirname "$0")/ritsu-acme-renew.timer" /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now ritsu-acme-renew.timer
+echo "acme.sh $VERSION installed. Next: export the DNS provider's credentials, then run:"
+echo "  ritsu-acme-issue <host name> <acme.sh dns hook, e.g. dns_cf>"

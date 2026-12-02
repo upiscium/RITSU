@@ -1,0 +1,14 @@
+#!/bin/sh
+# Issue (DNS-01) and install the certificate for the proxy's host name, run as root:
+#   export <the DNS provider's credential variables>   # see acme.sh's dnsapi docs; kept only in this shell
+#   ritsu-acme-issue <host name> <dns hook>
+# The certificate and key go to /etc/caddy/certs/<host name>.{crt,key}; renewals reload Caddy.
+set -eu
+NAME=${1:?host name}
+HOOK=${2:?acme.sh dns hook (e.g. dns_cf)}
+case "$NAME" in *[!a-zA-Z0-9.-]*|"") echo "bad host name" >&2; exit 2;; esac
+ACME="/var/lib/acme/acme.sh --home /var/lib/acme"
+$ACME --issue --dns "$HOOK" -d "$NAME" || [ $? -eq 2 ]   # 2 = already valid, not due for renewal
+$ACME --install-cert -d "$NAME" \
+  --fullchain-file "/etc/caddy/certs/$NAME.crt" --key-file "/etc/caddy/certs/$NAME.key" \
+  --reloadcmd "chgrp caddy /etc/caddy/certs/$NAME.crt /etc/caddy/certs/$NAME.key && chmod 0640 /etc/caddy/certs/$NAME.crt /etc/caddy/certs/$NAME.key && systemctl reload caddy"

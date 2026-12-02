@@ -1,12 +1,17 @@
 # Local TLS-terminating proxy (one option; any proxy that sets X-Forwarded-For/-Proto
-# and listens only for the LAN works). The gateway and the admin web trust it through
+# and listens only for the LAN/tailnet works). The gateway and the admin web trust it through
 # `trusted_proxies = ["127.0.0.1/32"]`, so it must connect from 127.0.0.1.
-# Certificates: use the same DNS-01 method as the rest of the network. For an acceptance run
-# without public DNS, add `tls internal` to each site (Caddy's own local CA) and trust that CA
-# on the test client.
+#
+# Certificates: DNS-01 with acme.sh (see deploy/proxy/acme/: ritsu-acme-install, ritsu-acme-issue).
+# The certificate and key are read from /etc/caddy/certs/<host name>.{crt,key}; each host name
+# must also be in the gateway's / admin web's `allowed_hosts`.
+# For an acceptance run without public DNS, use `tls internal` instead (Caddy's own local CA)
+# and trust that CA on the test client.
 <gateway host name> {
+	tls /etc/caddy/certs/<gateway host name>.crt /etc/caddy/certs/<gateway host name>.key
 	reverse_proxy 127.0.0.1:8080
 }
 <admin host name> {
+	tls /etc/caddy/certs/<admin host name>.crt /etc/caddy/certs/<admin host name>.key
 	reverse_proxy 127.0.0.1:8443
 }

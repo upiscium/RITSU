@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew the TLS proxy certificates (acme.sh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/var/lib/acme/acme.sh --home /var/lib/acme --cron

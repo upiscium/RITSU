@@ -57,7 +57,7 @@ VMの作成・ACL変更・デプロイは、別途Human承認を取ってから�
 5. **ファイアウォール**: `deploy/nftables/ritsu.nft.example` を埋めて `nft -c -f` で検査してから適用。**自分が締め出されないよう、
    適用時に自動解除のタイマーを仕掛ける**（`systemd-run --on-active=300 nft delete table inet ritsu`）。新しいSSH接続で到達を確認してから
    タイマーを止め、`/etc/nftables.conf` に `include` して `systemctl enable nftables`。
-6. **TLSプロキシ**: `deploy/proxy/Caddyfile.example`（一例）。証明書は既存の運用（DNS-01）に合わせる（公開DNSの無い受入環境では `tls internal`）。
+6. **TLSプロキシ**: `deploy/proxy/Caddyfile.example`（一例）。証明書は acme.sh の DNS-01（`deploy/proxy/acme/`: `ritsu-acme-install` で導入し、DNS プロバイダの認証情報を環境変数に出してから `ritsu-acme-issue <ホスト名> <dnsフック>`。更新は systemd タイマー）。公開DNSの無い受入環境では `tls internal`。
    プロキシは `127.0.0.1` から接続すること（`trusted_proxies` と一致させる）。
 6b. **tailnet への参加**（tailnet 経路を使う場合）: Tailscale 社の公式 apt リポジトリ（Debian 13 の標準にはない。
    `pkgs.tailscale.com/stable/debian trixie`、`signed-by` で鍵を限定）から `tailscale` を入れ、
