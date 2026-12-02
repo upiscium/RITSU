@@ -407,3 +407,31 @@ def test_boot_order_and_optional_paths_so_a_missing_path_cannot_stop_a_unit() ->
         "restart: unless-stopped"
         in (DEPLOY / "acceptance/mock-mcp/compose.yml").read_text()
     )
+
+
+def test_e2e_prepare_script_builds_stacks_with_mock_backends(tmp_path: Path) -> None:
+    import subprocess
+
+    root = Path(__file__).resolve().parent.parent / "deploy" / "acceptance" / "e2e"
+    nb, ob = tmp_path / "nb", tmp_path / "ob"
+    (nb / "tests").mkdir(parents=True)
+    ob.mkdir()
+    for d in (nb, ob):
+        (d / "server.py").write_text("print('x')\n")
+        (d / "requirements.txt").write_text("\n")
+        (d / "compose.yml").write_text("services:\n  app:\n    build: .\n")
+        (d / "Dockerfile").write_text("FROM scratch\nCOPY server.py .\n")
+    (nb / "tests" / "mock_netbox.py").write_text("Handler = None\n")
+    out = tmp_path / "out"
+    subprocess.run(
+        ["sh", str(root / "prepare.sh"), str(nb), str(ob), str(out)], check=True
+    )
+    for stack, mock in (("netbox", "mock-netbox"), ("obsidian", "mock-webdav")):
+        text = (out / stack / "compose.yml").read_text()
+        assert (
+            mock in text and "ports:" not in text.split(mock)[1]
+        )  # backend is not published
+        assert (
+            "COPY --chmod=0644 server.py ." in (out / stack / "Dockerfile").read_text()
+        )
+        assert "ALLOW_WRITE=false" in (out / stack / ".env").read_text()

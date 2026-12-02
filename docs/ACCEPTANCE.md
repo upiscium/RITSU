@@ -84,3 +84,17 @@ Status: **テストVM（Debian 13）で A・B・C を実施済み**（2026-12-01
 | 未実施 | ― | D（実MCP）、E（復旧演習）、Muse用のACLでの確認 |
 
 実施中に見つかり、修正した問題は `docs/DEPLOYMENT.md` の「実機で分かったこと」に列挙している。
+
+## 実MCP（上流）での E2E — 模擬バックエンド（2026-12-02）
+
+`deploy/acceptance/e2e/`（`prepare.sh` と参照クライアント `client.py`）で、上流の NetboxMCP / ObsidianMCP を管理対象スタックとして
+載せ、同じ compose プロジェクト内の模擬 NetBox / 模擬 WebDAV を背後に置いて通した。本番の NetBox・vault と認証情報は使っていない。
+
+| 項目 | 結果 |
+|---|---|
+| 登録 | NetBox 20 ツール（読み取り12・書き込み8）、Obsidian 8 ツール（読み取り4・書き込み4）。宣言どおりに分類 |
+| 公開 | 読み取りのみ承認（12 + 4）。クライアントに allow ルール（`*`）を付けても、書き込みは `unpublished` で拒否 |
+| LAN（HTTPS・証明書検証あり） | 15/15 |
+| tailnet 直接（HTTP） | 15/15 |
+| アクセスログ | 接続元とスキームが経路ごとに記録される（LAN は https 真、tailnet は偽） |
+| 上流の指摘 | スタックのファイルは 0640 のため、`COPY server.py` だと `USER app` が読めない。`COPY --chmod=0644` が必要（`prepare.sh` は補う） |
