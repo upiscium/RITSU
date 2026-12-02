@@ -13,7 +13,7 @@ table inet ritsu {
     ip protocol icmp accept
     tcp dport 22 ip saddr @lan accept                      # administration (ssh)
     # (a set cannot be referenced inside an anonymous set: one rule per set)
-    tcp dport 443 ip saddr @lan accept                     # local TLS proxy: the LAN's only way in
+    tcp dport 443 ip saddr @lan accept                     # local TLS proxy: the only LAN entry to THIS VM's services (it says nothing about the MCP servers themselves)
     tcp dport 443 ip saddr @tailnet accept
     tcp dport 8080 ip saddr @tailnet accept                # gateway, direct over the tailnet
     tcp dport 8443 ip saddr @tailnet accept                # admin web, direct over the tailnet
