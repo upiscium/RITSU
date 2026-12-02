@@ -1,6 +1,8 @@
 [Unit]
 Description=RITSU admin web (management plane)
-After=network-online.target ritsu-admin-helper.service
+# tailscaled: the admin web binds the tailnet address, which exists only once the tailnet is up (harmless if
+# tailscale is not installed).
+After=network-online.target ritsu-admin-helper.service tailscaled.service
 Wants=network-online.target
 Requires=ritsu-admin-helper.service
 
@@ -18,7 +20,7 @@ RestartSec=3
 # The only writer of state. It edits the stacks' files but has no docker of its own.
 ReadOnlyPaths=/etc/ritsu /run/ritsu-gateway
 ReadWritePaths=/var/lib/ritsu/state /var/lib/ritsu/auth /var/lib/ritsu/admin /var/log/ritsu/admin /opt/stacks
-InaccessiblePaths=/run/docker.sock /var/run/docker.sock /var/log/ritsu/gateway
+InaccessiblePaths=-/run/docker.sock -/var/run/docker.sock -/var/log/ritsu/gateway
 
 NoNewPrivileges=yes
 ProtectSystem=strict

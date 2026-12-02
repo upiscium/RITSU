@@ -1,6 +1,8 @@
 [Unit]
 Description=RITSU gateway (data plane)
-After=network-online.target
+After=network-online.target ritsu-admin-helper.service
+# (ordering only, no dependency: the gateway must not need the helper. It makes /run/ritsu exist before
+# the sandbox is built.)
 Wants=network-online.target
 
 [Service]
@@ -17,7 +19,9 @@ RestartSec=3
 # The gateway can read state but not write it, and can never reach docker or the stacks.
 ReadOnlyPaths=/var/lib/ritsu/state /var/lib/ritsu/auth /etc/ritsu
 ReadWritePaths=/var/log/ritsu/gateway /run/ritsu-gateway
-InaccessiblePaths=/opt/stacks /run/docker.sock /var/run/docker.sock /var/lib/ritsu/admin /var/log/ritsu/admin /run/ritsu
+# The "-" makes a path optional: systemd refuses to start a unit whose InaccessiblePaths= target does not
+# exist yet (found on the acceptance VM at boot: /run/ritsu did not exist when the gateway started).
+InaccessiblePaths=-/opt/stacks -/run/docker.sock -/var/run/docker.sock -/var/lib/ritsu/admin -/var/log/ritsu/admin -/run/ritsu
 
 NoNewPrivileges=yes
 ProtectSystem=strict

@@ -59,6 +59,12 @@ VMの作成・ACL変更・デプロイは、別途Human承認を取ってから�
    タイマーを止め、`/etc/nftables.conf` に `include` して `systemctl enable nftables`。
 6. **TLSプロキシ**: `deploy/proxy/Caddyfile.example`（一例）。証明書は既存の運用（DNS-01）に合わせる（公開DNSの無い受入環境では `tls internal`）。
    プロキシは `127.0.0.1` から接続すること（`trusted_proxies` と一致させる）。
+6b. **tailnet への参加**（tailnet 経路を使う場合）: Tailscale 社の公式 apt リポジトリ（Debian 13 の標準にはない。
+   `pkgs.tailscale.com/stable/debian trixie`、`signed-by` で鍵を限定）から `tailscale` を入れ、
+   `tailscale up --login-server=<Headscale の URL> --hostname=<ホスト名> --accept-dns=false`（**VM の DNS 設定を書き換えない**）。
+   表示される登録キーを、Headscale 側の管理者が `headscale nodes register --user <ユーザー> --key <キー>` で承認する。
+   参加後、VM の tailnet アドレスを `gateway.toml` / `admin-web.toml` の `allowed_hosts` に加え、`admin-web.toml` の `binds` にも加える。
+   ACL は、必要な許可（例: クライアントからゲートウェイのポートだけ。管理 Web のポートは含めない）を、tailnet の管理者が追加する。
 7. **サービス**: `deploy/systemd/*.service` を `/etc/systemd/system/` へ置き、
    `systemctl enable --now ritsu-admin-helper ritsu-admin-web ritsu-gateway`。
    `systemd-analyze security ritsu-gateway ritsu-admin-web ritsu-admin-helper` の結果を記録する。
@@ -83,6 +89,8 @@ VMごと、PVE側で取得する（アプリ側のバックアップ機構は持
 - `docker compose ps --format json` は1行1オブジェクト（NDJSON）で `Service` / `State` / `Health` / `Name` / `ExitCode` を持つ。`images --format json` は配列で、`ID`（完全な `sha256:…`）と `ContainerName` を持つ。実装の想定と一致
 - **イメージIDを固定した `image:` はロールバックに使える**。`build:` のサービスでも再ビルドされず、旧イメージで起動する
 - 3つのユニットの堅牢化（`ProtectSystem=strict`、`InaccessiblePaths`、`RestrictAddressFamilies`、`SystemCallFilter` 等）と、ヘルパー経由のdocker CLIは両立した
+- **再起動しても自動で戻る**（約30秒）: ファイアウォール、tailnet への参加（同じアドレス）、`/run` のディレクトリ、管理 Web の tailnet アドレスへの bind、ゲートウェイの状態ファイル。ゲストエージェントも自動起動する
+- **tailnet 経路**: LAN（TLSプロキシ経由）と tailnet（直接HTTP）で、同じクライアントが同じツール一覧・同じ結果・同じ拒否を得る。信頼しない接続元の `X-Forwarded-For` は無視される
 - `InaccessiblePaths` の中では、**rootでも** `docker.sock` に接続できない（パスは接続不能なソケット状のノードで覆われるため、`test -S` は真になる）
 - 管理Webは `ritsu-helper` グループへchownでき、ゲートウェイは `ritsu-read` 経由で認証DBを読み取り専用で開ける。LANからのHTTPSはローカルTLSプロキシ越しに通る
 
@@ -94,6 +102,8 @@ VMごと、PVE側で取得する（アプリ側のバックアップ機構は持
 - カタログ（キャッシュ）を失うと、管理画面からは復旧できなかった。登録済みのサーバに「再構築」を出す
 - `/opt/stacks` と `/var/lib/ritsu` が 0755 だと、他のユーザー（ゲートウェイ）に、中のディレクトリの名前が見えた。0711（通過のみ）にした
 - 模擬MCPのDockerfileが、`USER nobody` で、権限0640のままコピーされたスクリプトを読めなかった（`COPY --chmod=0644`）
+- **起動時の順序**: ゲートウェイが `status=226/NAMESPACE` で1回失敗した（`InaccessiblePaths=` の `/run/ritsu` が、ヘルパーのユニットが作る前で存在しなかった）。`InaccessiblePaths=` の項目は `-` を付けて任意にし、`/run/ritsu` は `tmpfiles` で最初から作り、ヘルパーの `RuntimeDirectoryPreserve=yes`、ゲートウェイのヘルパーの後への順序（依存はしない）、管理 Web の `tailscaled` の後への順序を入れた
+- **コンテナが再起動後に戻らなかった**: composeに `restart:` が無かった。MCPサーバのスタックには **`restart: unless-stopped` を付ける**（キットの例に追加）
 
 設計上の限界（要判断。#25 に記録）:
 - **アップデートのロールバックはイメージだけを戻す。** 設定（`.env` / compose）が原因の失敗は、イメージを戻しても直らず `rollback_failed` になる。
@@ -101,7 +111,7 @@ VMごと、PVE側で取得する（アプリ側のバックアップ機構は持
 
 ## まだ確かめていないこと
 
-- tailnet経路（VMのtailnet参加とACL変更が必要）。ACCEPTANCE の A5・C13 のtailnet側
+- Muse（`tag:muse` など）からの経路。確認に使ったのは、tailnet 上のこの手順の実施端末で、Muse 用の ACL（ゲートウェイのポートだけを許可し、管理 Web のポートは含めない）は未設定・未確認
 - 実MCP（NetBox MCP / Obsidian MCP）との同等性（D）。上流が、RITSU VMからの接続先を許可していること（Host検証。#22）
 - PVEのバックアップからの復旧演習（E）と、バックアップ方式（停止 / スナップショット / freeze）の選択。ゲストエージェントは導入・応答確認済み
 - 長時間の運用（セッションの上限、ログのローテーション、メモリ）
