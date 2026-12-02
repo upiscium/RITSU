@@ -7,6 +7,7 @@ route (404 for anything not registered) -> JSON-RPC inspection / authorization
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import secrets
 import time
@@ -86,6 +87,9 @@ class Ctx:
     method: str | None = None
     tool: str | None = None
     status: int | None = None
+    # Who is on the other end, as seen through the trusted proxies (the TCP peer otherwise).
+    source_ip: str | None = None
+    https: bool | None = None
 
 
 class Gateway:
@@ -116,6 +120,8 @@ class Gateway:
             "server": ctx.server,
             "method": ctx.method,
             "tool": ctx.tool,
+            "source_ip": ctx.source_ip,
+            "https": ctx.https,
             "outcome": outcome,
             "http_status": ctx.status,
             "duration_ms": int((time.monotonic() - ctx.start) * 1000),
@@ -211,6 +217,7 @@ class Gateway:
                     verb = self.command
                 ctx = Ctx(secrets.token_hex(8), time.monotonic())
                 try:
+                    self._identify(ctx)
                     self._route(verb, ctx)
                 except (BrokenPipeError, ConnectionResetError):
                     return
@@ -219,6 +226,20 @@ class Gateway:
                     if ctx.status is None:
                         self._error(ctx, 500, None, -32603, "internal error")
                     gw.safe_log(ctx, "internal_error")
+
+            def _identify(self, ctx: Ctx) -> None:
+                """Record the effective client address first, so that even refused requests are
+                attributable. X-Forwarded-* count only from trusted proxies (forgeries are ignored)."""
+                try:
+                    addr, https = effective_client(
+                        self.client_address[0],
+                        self.headers.get("X-Forwarded-For", ""),
+                        self.headers.get("X-Forwarded-Proto", ""),
+                        gw.config.trusted_proxies,
+                    )
+                    ctx.source_ip, ctx.https = str(addr), https
+                except ValueError:
+                    ctx.source_ip, ctx.https = str(self.client_address[0]), False
 
             def _route(self, verb: str, ctx: Ctx) -> None:
                 cfg = gw.config
@@ -233,13 +254,8 @@ class Gateway:
                 if origin is not None and origin.lower() not in cfg.allowed_origins:
                     self._reply(ctx, 403)
                     return gw.safe_log(ctx, "origin_rejected")
-                ip, https = effective_client(
-                    self.client_address[0],
-                    self.headers.get("X-Forwarded-For", ""),
-                    self.headers.get("X-Forwarded-Proto", ""),
-                    cfg.trusted_proxies,
-                )
-                if in_networks(ip, cfg.https_required_cidrs) and not https:
+                ip = ipaddress.ip_address(ctx.source_ip or self.client_address[0])
+                if in_networks(ip, cfg.https_required_cidrs) and not ctx.https:
                     # e.g. the LAN: bearer tokens must not cross it in clear text
                     self._reply(ctx, 403)
                     return gw.safe_log(ctx, "https_required")
