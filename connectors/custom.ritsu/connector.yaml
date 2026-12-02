@@ -1,0 +1,6 @@
+id: "custom.ritsu"
+title: "RITSU (home MCP gateway)"
+description: "Use the user's home MCP servers (currently NetBox records and the Obsidian vault, read-only) through the RITSU gateway on their tailnet. One connector for every server; pick the server with --server."
+include_in_prompt: true
+require_auth: false
+aliases: ["ritsu", "netbox", "IPAM", "インフラ台帳", "obsidian"]
