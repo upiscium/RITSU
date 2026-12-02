@@ -3,6 +3,8 @@
 services:
   mock:
     build: .
+    # An MCP server must come back by itself after a reboot (the acceptance run found it did not).
+    restart: unless-stopped
     environment:
       MOCK_TOOLS_VERSION: ${MOCK_TOOLS_VERSION}
       MOCK_HEALTH: ${MOCK_HEALTH}
