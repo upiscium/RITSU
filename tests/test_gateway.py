@@ -662,6 +662,31 @@ def test_forwarding_headers_are_ignored_unless_they_come_from_a_trusted_proxy(
     assert env.call("/netbox/mcp", msg, headers=forged)[0] == 200
 
 
+def test_access_log_records_the_effective_source_address_even_for_refusals(
+    env: Env,
+) -> None:
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    # direct peer, no trusted proxy: the TCP peer address, not the forged header
+    _restrict(env, trusted_proxies=[])
+    env.call("/netbox/mcp", msg, headers={"X-Forwarded-For": "10.12.5.5"})
+    # a trusted proxy: the forwarded client and scheme are believed
+    _restrict(env, trusted_proxies=["127.0.0.1/32"])
+    env.call(
+        "/netbox/mcp",
+        msg,
+        headers={"X-Forwarded-For": "10.12.7.7", "X-Forwarded-Proto": "https"},
+    )
+    # refused before authentication still carries the address
+    env.call("/netbox/mcp", msg, headers={"Host": "evil.example"})
+    recs = env.wait_records(lambda r: any(x["outcome"] == "host_rejected" for x in r))
+    ok = [r for r in recs if r["outcome"] not in ("host_rejected",)]
+    assert any(r["source_ip"] == "127.0.0.1" and r["https"] is False for r in ok)
+    assert any(r["source_ip"] == "10.12.7.7" and r["https"] is True for r in ok)
+    rejected = [r for r in recs if r["outcome"] == "host_rejected"]
+    assert rejected and all(r["source_ip"] == "127.0.0.1" for r in rejected)
+    assert not any(r["source_ip"] == "10.12.5.5" for r in recs)  # forgery ignored
+
+
 def test_https_rule_is_off_by_default_and_configurable(
     env: Env, tmp_path: Path
 ) -> None:

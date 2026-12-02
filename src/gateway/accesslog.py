@@ -21,6 +21,8 @@ FIELDS = frozenset(
         "server",
         "method",
         "tool",
+        "source_ip",
+        "https",
         "outcome",
         "http_status",
         "duration_ms",
