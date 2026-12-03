@@ -65,6 +65,17 @@ VMの作成・ACL変更・デプロイは、別途Human承認を取ってから�
    表示される登録キーを、Headscale 側の管理者が `headscale nodes register --user <ユーザー> --key <キー>` で承認する。
    参加後、VM の tailnet アドレスを `gateway.toml` / `admin-web.toml` の `allowed_hosts` に加え、`admin-web.toml` の `binds` にも加える。
    ACL は、必要な許可（例: クライアントからゲートウェイのポートだけ。管理 Web のポートは含めない）を、tailnet の管理者が追加する。
+6c. **共通のTLS前段（tailnet で複数サービスを公開する場合の構成）**: VM ごとに証明書の仕組みを持たず、tailnet 上の専用ホスト
+   （専用LXC。PVEのVMごとバックアップの対象）に、リバースプロキシ（NPM。バージョン固定、`network_mode: host`）を1つ置き、
+   ワイルドカード証明書（DNS-01）で終端する。前段の裏のゲートウェイはプレーンHTTPのまま。RITSU側の条件:
+   - 前段 → ゲートウェイは **tailnet 経由**（WireGuardで暗号化。LANの平文経由にしない）。
+   - `gateway.toml` の `trusted_proxies` に前段の tailnet アドレスを加える（加えないと `X-Forwarded-*` が無視され、
+     接続元とHTTPSの判定が崩れる）。公開名を `allowed_hosts` に加える。
+   - 前段は `X-Forwarded-For` / `X-Forwarded-Proto` を付ける（NPMは既定）。MCPが誤って止まるため、
+     「Block Common Exploits」は使わない。管理画面は tailnet の管理者の端末だけに限り、多要素認証を有効にする。
+   - 前段のノードの ACL: クライアント側 → 前段の 443、前段 → ゲートウェイの 8080。
+   - 公開名は **ノード名と重ならない名前**にする。
+   - このとき 6 の VM 内プロキシは不要（LANの端末も前段経由にするか、VM内プロキシを残すかは運用で決める）。
 7. **サービス**: `deploy/systemd/*.service` を `/etc/systemd/system/` へ置き、
    `systemctl enable --now ritsu-admin-helper ritsu-admin-web ritsu-gateway`。
    `systemd-analyze security ritsu-gateway ritsu-admin-web ritsu-admin-helper` の結果を記録する。
@@ -85,6 +96,15 @@ VMごと、PVE側で取得する（アプリ側のバックアップ機構は持
 
 ## 実機で分かったこと（テストVMでの受入確認。2026-12）
 
+- **tailnet の名前解決（Headscale）**: MagicDNS を無効にしても、`base_domain` は**検索ドメインとして配られ**、クライアントは
+  その下のノード名をローカルに解決し続ける（公開DNSの同名レコードより優先される）。サービス用の名前と衝突する場合は、
+  `base_domain` を実サービスに使わない名前（私的用途に予約された接尾辞など）に変える。変更後は Headscale を再起動し、
+  端末は DNS 設定を再取得する。
+- **Tailscale 1.106.3 は、この環境（Headscale + 非特権LXC）でWireGuardのデータ通信が通らなかった**（disco の ping は通る。
+  ハンドシェイクが完了しない）。1.104.7 に下げると通った。原因は未特定。前段は 1.104.7 に固定（`apt-mark hold`）。
+  更新するときは、通信の確認をしてから進める。
+- 前段のノードは、タグなしで登録するとユーザー所有になり、タグ付きのルールが効かない。登録後にタグを付け直す。
+  タグ付きノードが他ノードへ接続するには、そのタグが送信元のルールが要る。
 確認できた前提:
 - `docker compose ps --format json` は1行1オブジェクト（NDJSON）で `Service` / `State` / `Health` / `Name` / `ExitCode` を持つ。`images --format json` は配列で、`ID`（完全な `sha256:…`）と `ContainerName` を持つ。実装の想定と一致
 - **イメージIDを固定した `image:` はロールバックに使える**。`build:` のサービスでも再ビルドされず、旧イメージで起動する
@@ -111,7 +131,7 @@ VMごと、PVE側で取得する（アプリ側のバックアップ機構は持
 
 ## まだ確かめていないこと
 
-- Muse（`tag:muse` など）からの経路。確認に使ったのは、tailnet 上のこの手順の実施端末で、Muse 用の ACL（ゲートウェイのポートだけを許可し、管理 Web のポートは含めない）は未設定・未確認
+- Muse の端末からの経路。確認に使ったのは、tailnet 上のこの手順の実施端末で、Muse 用の ACL（ゲートウェイのポートだけを許可し、管理 Web のポートは含めない）は未設定・未確認
 - 実MCP（NetBox MCP / Obsidian MCP）との同等性（D）。上流が、RITSU VMからの接続先を許可していること（Host検証。#22）
 - PVEのバックアップからの復旧演習（E）と、バックアップ方式（停止 / スナップショット / freeze）の選択。ゲストエージェントは導入・応答確認済み
 - 長時間の運用（セッションの上限、ログのローテーション、メモリ）
