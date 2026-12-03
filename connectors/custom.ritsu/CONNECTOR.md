@@ -19,10 +19,11 @@ python3 ~/workspace/custom-connectors/custom.ritsu/bin/client.py call-tool --ser
 
 ## Connection
 
-- Plain HTTP over the tailnet to the gateway (fixed address and port in `client.py`, `GATEWAY`; one
-  form only — IP literal *or* MagicDNS name — each needs its own first-use tunnel approval).
-- Requests go through the runtime tailnet tunnel proxy (`HTTPS_PROXY` with port `3130`). The proxy
-  value embeds a runtime credential: never print or log it.
+- HTTPS (443) to a **host name** registered with the platform (fixed in `client.py`, `GATEWAY`). The name
+  points at the shared TLS front on the tailnet, which forwards to the gateway. No IP literal, no plain
+  HTTP, no other port (the platform substitutes the credential only for a registered HTTPS host name).
+- Requests go through the runtime tailnet tunnel proxy (`HTTPS_PROXY` with port `3130`, CONNECT). The proxy
+  value embeds a runtime credential: never print or log it. The certificate is verified normally.
 - The endpoint is checked at start-up (scheme, host, port, no userinfo/query/fragment); redirects are refused;
   no automatic retry or replay; timeout 45 s.
 
@@ -31,7 +32,7 @@ python3 ~/workspace/custom-connectors/custom.ritsu/bin/client.py call-tool --ser
 - RITSU issues a token for this client (shown once, by the admin). It is registered once as a
   platform credential for the gateway host; the runtime substitutes it into requests to that host only.
   The value is never in this folder, in a file, in a command line, in logs or in this document.
-- `client.py` gets the header value from `platform_bearer()` (wired to the platform helper).
+- `client.py` gets the header value from `platform_bearer()` (wired to the platform helper; verified end to end for this path).
   `RITSU_TOKEN_FILE` (mode 0600, outside Git) exists only for development and tests.
 - Rotation / recovery: re-register the credential with the new token. The client keeps no state.
 
