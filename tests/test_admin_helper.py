@@ -36,7 +36,8 @@ echo "$PWD|$*" >> {self.log}
 [ "$(cat {self.mode})" = fail ] && echo "boom: something broke" >&2 && exit 3
 case " $* " in
   *" config "*) cat {self.cfg} ;;
-  *" ps "*) echo '{{"Service":"app","State":"running"}}'; echo '{{"Service":"db","State":"running"}}' ;;
+  *" ps "*) echo '{{"Service":"app","State":"running","ID":"aaaaaaaaaaaa1111"}}'; echo '{{"Service":"db","State":"running","ID":"bbbbbbbbbbbb2222"}}'; echo '{{"Service":"old","State":"exited","ID":"cccccccccccc3333"}}' ;;
+  *" stats "*) echo '{{"ID":"aaaaaaaaaaaa","CPUPerc":"1.5%","MemUsage":"10MiB / 1GiB","MemPerc":"1.0%"}}'; echo '{{"ID":"bbbbbbbbbbbb","CPUPerc":"2.5%","MemUsage":"20MiB / 1GiB","MemPerc":"2.0%"}}' ;;
   *" images "*) echo '[{{"ContainerName":"c","ID":"sha256:abc"}}]' ;;
   *" logs "*) echo "line1"; echo "line2" ;;
   *) echo done ;;
@@ -65,7 +66,7 @@ def env(tmp_path: Path) -> tuple[DockerCompose, Fake, Path]:
 def test_verbs_build_fixed_commands(env: Any) -> None:
     dc, fake, d = env
     assert dc.config("netbox") == CONFIG
-    assert [r["Service"] for r in dc.ps("netbox")] == ["app", "db"]
+    assert [r["Service"] for r in dc.ps("netbox")] == ["app", "db", "old"]
     assert dc.images("netbox")[0]["ID"] == "sha256:abc"
     assert dc.logs("netbox", "app", 50).splitlines() == ["line1", "line2"]
     dc.pull("netbox", ["app"])
@@ -195,7 +196,7 @@ def served(
 def test_client_server_roundtrip_and_socket_is_owner_only(served: Any) -> None:
     client, fake, _d, srv = served
     assert stat.S_IMODE(Path(srv.server_address).stat().st_mode) == 0o600
-    assert [r["Service"] for r in client.ps("netbox")] == ["app", "db"]
+    assert [r["Service"] for r in client.ps("netbox")] == ["app", "db", "old"]
     assert client.logs("netbox", "app", 10).splitlines() == ["line1", "line2"]
     client.up("netbox", ["app"])
     assert any(c.endswith("up -d app") for c in fake.calls())
@@ -334,3 +335,31 @@ def test_up_refuses_a_config_that_violates_the_policy(env: Any) -> None:
     fake.cfg.write_text(json.dumps(CONFIG))
     dc.up("netbox")
     assert fake.calls()[-1].endswith("up -d")
+
+
+def test_lifecycle_verbs_build_fixed_commands_and_never_touch_volumes(env: Any) -> None:
+    dc, fake, d = env
+    dc.stop("netbox")
+    dc.restart("netbox")
+    dc.down("netbox")
+    stop, restart, down = fake.calls()[-3:]
+    assert stop.endswith(f"compose --project-directory {d} -f {d}/compose.yml stop")
+    assert restart.endswith("restart") and down.endswith("compose.yml down")
+    assert "-v" not in down.split() and "--volumes" not in down and "--rmi" not in down
+    dc.restart("netbox", ["app"])
+    assert fake.calls()[-1].endswith("restart app")
+    with pytest.raises(HelperError):
+        dc.stop("netbox", ["--all"])
+    with pytest.raises(HelperError):
+        dc.down("other")
+
+
+def test_stats_asks_docker_only_about_running_containers_of_the_stack(env: Any) -> None:
+    dc, fake, _ = env
+    rows = dc.stats("netbox")
+    call = fake.calls()[-1]
+    assert "|stats --no-stream --format " in call
+    assert "aaaaaaaaaaaa1111" in call and "bbbbbbbbbbbb2222" in call
+    assert "cccccccccccc3333" not in call  # exited containers are not asked about
+    assert {r["Service"] for r in rows} == {"app", "db"}
+    assert {r["CPUPerc"] for r in rows} == {"1.5%", "2.5%"}

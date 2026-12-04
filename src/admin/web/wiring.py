@@ -65,7 +65,7 @@ def build_stacks_ui(
         health_timeout=cfg.health_timeout,
         shared=shared,
     )
-    return StacksUI(stacks, editor, updater, client, clock)
+    return StacksUI(stacks, editor, updater, client, clock, audit)
 
 
 def build_catalog_ui(

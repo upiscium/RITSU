@@ -88,6 +88,18 @@ class HelperClient:
             "up", stack=stack, services=services, override_file=override_file
         )  # type: ignore[no-any-return]
 
+    def stop(self, stack: str, services: list[str] | None = None) -> str:
+        return self._call("stop", stack=stack, services=services)  # type: ignore[no-any-return]
+
+    def restart(self, stack: str, services: list[str] | None = None) -> str:
+        return self._call("restart", stack=stack, services=services)  # type: ignore[no-any-return]
+
+    def down(self, stack: str) -> str:
+        return self._call("down", stack=stack)  # type: ignore[no-any-return]
+
+    def stats(self, stack: str) -> list[dict[str, Any]]:
+        return self._call("stats", stack=stack)  # type: ignore[no-any-return]
+
     def config_active(self, stack: str, *, interpolate: bool) -> dict[str, Any]:
         """``docker compose config`` of the stack's active compose file."""
         result = self._call("config", stack=stack, interpolate=interpolate)

@@ -84,6 +84,38 @@ class Ops:
     def images(self, stack: str) -> list[dict[str, Any]]:
         return [{"ContainerName": f"{stack}-app-1", "ID": OLD}]
 
+    def stats(self, stack: str) -> list[dict[str, Any]]:
+        self.calls.append("stats")
+        return [
+            {
+                "Service": "app",
+                "CPUPerc": "1.25%",
+                "MemUsage": "40MiB / 1GiB",
+                "MemPerc": "3.91%",
+            },
+            {
+                "Service": "db",
+                "CPUPerc": "0.75%",
+                "MemUsage": "60MiB / 1GiB",
+                "MemPerc": "5.86%",
+            },
+        ]
+
+    def stop(self, stack: str, services: list[str] | None = None) -> str:
+        return self._lifecycle("stop")
+
+    def restart(self, stack: str, services: list[str] | None = None) -> str:
+        return self._lifecycle("restart")
+
+    def down(self, stack: str) -> str:
+        return self._lifecycle("down")
+
+    def _lifecycle(self, op: str) -> str:
+        self.calls.append(f"lifecycle:{op}")
+        if op in self.fail:
+            raise ComposeError(self.fail[op])
+        return ""
+
     def logs(self, stack: str, service: str | None = None, tail: int = 200) -> str:
         self.calls.append(f"logs:{service}:{tail}")
         if "logs" in self.fail:
@@ -192,7 +224,9 @@ class Env:
             sleep=lambda s: None,
         )
         ui = (
-            StacksUI(stacks, editor, updater, self.ops, self.clock) if with_ui else None
+            StacksUI(stacks, editor, updater, self.ops, self.clock, self.events.append)
+            if with_ui
+            else None
         )  # type: ignore[arg-type]
         cfg = WebConfig(
             binds=(("127.0.0.1", 0),),
@@ -521,3 +555,127 @@ def test_wiring_builds_the_ui_only_when_configured(tmp_path: Path) -> None:
     )
     ui = build_stacks_ui(cfg, lambda e: None)
     assert isinstance(ui, StacksUI)
+
+
+# ---- cards, split view, lifecycle ------------------------------------------------------------
+
+
+def test_list_shows_cards_with_status_cpu_and_ram_linking_to_the_detail(
+    env: Env,
+) -> None:
+    c = env.client()
+    status, body, headers = c.req("GET", "/stacks")
+    assert status == 200 and "class=card" in body
+    assert "href='/stacks/netbox'" in body and "href='/stacks/obsidian'" in body
+    assert "running" in body
+    assert "CPU 2.0%" in body  # 1.25 + 0.75
+    assert "RAM 100.0 MiB (9.8%)" in body  # 40 + 60 MiB, 3.91 + 5.86 %
+    assert headers.get("refresh")  # keeps itself current without scripts
+
+
+def test_a_stopped_stack_shows_stopped_without_asking_for_stats(env: Env) -> None:
+    env.ops.ps = lambda stack: []  # type: ignore[method-assign]
+    c = env.client()
+    _, body, _ = c.req("GET", "/stacks")
+    assert "stopped" in body and "CPU -" in body and "RAM -" in body
+    assert "stats" not in env.ops.calls
+
+
+def test_detail_layout_status_buttons_editor_logs_and_versions_in_order(
+    env: Env,
+) -> None:
+    c = env.client()
+    status, body, headers = c.req("GET", "/stacks/netbox")
+    assert status == 200
+    order = [
+        body.index("class='badge s-running'"),  # status, left of the buttons
+        body.index("name=op value='up'"),
+        body.index("name=op value='restart'"),
+        body.index("name=op value='stop'"),
+        body.index("name=op value='down'"),
+        body.index("name=compose_text"),  # editor below the buttons
+        body.index("<iframe class=logs"),  # logs on the other side
+        body.index("<h3>Versions</h3>"),  # versions under the logs
+    ]
+    assert order == sorted(order)
+    assert "compose.yml" in body and ".env" in body  # both editable
+    assert "frame-src 'self'" in headers["content-security-policy"]
+    assert "frame-ancestors 'none'" in headers["content-security-policy"]
+
+
+def test_embedded_logs_are_frameable_by_this_origin_only_and_scrubbed(env: Env) -> None:
+    c = env.client()
+    status, body, headers = c.req("GET", "/stacks/netbox/logs?embed=1")
+    assert status == 200
+    assert SECRET not in body and "<img src=x" not in body  # scrubbed and escaped
+    assert headers["x-frame-options"] == "SAMEORIGIN"
+    assert "frame-ancestors 'self'" in headers["content-security-policy"]
+    assert headers.get("refresh")
+    # the plain logs page and every other screen still refuse framing
+    _, _, plain = c.req("GET", "/stacks/netbox/logs")
+    assert plain["x-frame-options"] == "DENY"
+    # newest line first (no scripts to scroll to the bottom)
+    env.ops.log_text = "first\nsecond\nthird\n"
+    _, body, _ = c.req("GET", "/stacks/netbox/logs?embed=1")
+    assert body.index("third") < body.index("second") < body.index("first")
+
+
+@pytest.mark.parametrize("op", ["up", "stop", "restart"])
+def test_lifecycle_buttons_run_the_operation_audit_it_and_return_to_the_detail(
+    env: Env, op: str
+) -> None:
+    c = env.client()
+    status, _, headers = c.req("POST", "/stacks/netbox/action", form_for(c, op=op))
+    assert status == 303 and headers["location"] == f"/stacks/netbox?done={op}"
+    assert f"lifecycle:{op}" in env.ops.calls or op == "up"
+    event = env.events[-1]
+    assert event["event"] == "stack_action" and event["result"] == f"{op}:ok"
+    assert event["stack"] == "netbox" and event["actor"] == "admin"
+    _, body, _ = c.req("GET", f"/stacks/netbox?done={op}")
+    assert f"{op}: done" in body
+
+
+def test_down_needs_a_confirmation_step(env: Env) -> None:
+    c = env.client()
+    status, body, _ = c.req("POST", "/stacks/netbox/action", form_for(c, op="down"))
+    assert status == 200 and "Remove containers" in body
+    assert "lifecycle:down" not in env.ops.calls  # nothing ran yet
+    token = re.search(r"name=csrf value='([^']+)'", body)
+    assert token
+    status, _, _ = c.req(
+        "POST",
+        "/stacks/netbox/action",
+        {"csrf": token.group(1), "op": "down", "confirm": "1"},
+    )
+    assert status == 303 and "lifecycle:down" in env.ops.calls
+
+
+def test_lifecycle_rejects_unknown_operations_missing_csrf_and_unmanaged_stacks(
+    env: Env,
+) -> None:
+    c = env.client()
+    assert c.req("POST", "/stacks/netbox/action", form_for(c, op="rm -rf"))[0] == 400
+    assert c.req("POST", "/stacks/netbox/action", form_for(c, op="logs"))[0] == 400
+    assert (
+        c.req("POST", "/stacks/netbox/action", {"op": "stop"})[0] == 403
+    )  # no CSRF token
+    assert c.req("POST", "/stacks/unmanaged/action", form_for(c, op="stop"))[0] == 404
+    assert not any(call.startswith("lifecycle") for call in env.ops.calls)
+
+
+def test_a_failed_operation_is_reported_without_secrets_and_audited(env: Env) -> None:
+    env.ops.fail["restart"] = f"restart failed: token {SECRET} boom"
+    c = env.client()
+    status, body, _ = c.req("POST", "/stacks/netbox/action", form_for(c, op="restart"))
+    assert status == 200 and "restart failed" in body and SECRET not in body
+    assert env.events[-1]["result"] == "restart:failed"
+    assert SECRET not in json.dumps(env.events)
+
+
+def test_a_busy_stack_refuses_the_operation(env: Env) -> None:
+    from src.admin.locks import stack_lock
+
+    c = env.client()
+    with stack_lock(env.root / "netbox"):
+        status, _, _ = c.req("POST", "/stacks/netbox/action", form_for(c, op="stop"))
+    assert status == 409
