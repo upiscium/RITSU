@@ -568,8 +568,11 @@ def test_list_shows_cards_with_status_cpu_and_ram_linking_to_the_detail(
     assert status == 200 and "class=card" in body
     assert "href='/stacks/netbox'" in body and "href='/stacks/obsidian'" in body
     assert "running" in body
-    assert "CPU 2.0%" in body  # 1.25 + 0.75
-    assert "RAM 100.0 MiB (9.8%)" in body  # 40 + 60 MiB, 3.91 + 5.86 %
+    assert "<span>CPU</span><span>2.0%</span>" in body  # 1.25 + 0.75
+    assert (
+        "<span>RAM</span><span>100.0 MiB (9.8%)</span>" in body
+    )  # 40 + 60 MiB, 3.91 + 5.86 %
+    assert "role=progressbar" in body and "2 stacks" in body and "2 running" in body
     assert headers.get("refresh")  # keeps itself current without scripts
 
 
@@ -577,7 +580,8 @@ def test_a_stopped_stack_shows_stopped_without_asking_for_stats(env: Env) -> Non
     env.ops.ps = lambda stack: []  # type: ignore[method-assign]
     c = env.client()
     _, body, _ = c.req("GET", "/stacks")
-    assert "stopped" in body and "CPU -" in body and "RAM -" in body
+    assert "stopped" in body and "<span>CPU</span><span>-</span>" in body
+    assert "<span>RAM</span><span>-</span>" in body and "2 stopped" in body
     assert "stats" not in env.ops.calls
 
 
