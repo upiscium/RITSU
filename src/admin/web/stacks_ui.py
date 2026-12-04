@@ -47,41 +47,67 @@ EMBED_HEADERS = {
     ),
     "X-Frame-Options": "SAMEORIGIN",
 }
-DARK_BODY = "<style>.wrap{padding:0}body{background:#0b0f15}</style>"
+DARK_BODY = (
+    "<style>.wrap{padding:0}body{background:#070916}body::before{display:none}</style>"
+)
 LIST_REFRESH = "15"
 LOG_REFRESH = "5"
 
 CSS = """<style>
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
-a.card{display:block;background:var(--panel);border:1px solid var(--border);border-radius:10px;
-padding:14px 16px;text-decoration:none;color:inherit}
-a.card:hover{border-color:var(--link);box-shadow:0 1px 8px #7fb0ff22}
-.card .name{font-weight:600;font-size:16px;margin-bottom:8px;display:flex;justify-content:space-between}
-.meta{font-size:13px;color:var(--muted);display:flex;gap:16px;margin-top:6px}
-.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600}
-.s-running{background:#17402a;color:#86e3a6}.s-stopped{background:#2a303b;color:#aab4c3}
-.s-partial,.s-starting,.s-restarting{background:#4a3a10;color:#f2c768}
-.s-unhealthy,.s-unavailable{background:#4d1f1f;color:#ff9f9f}
+.summary{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px}
+.chip{background:var(--surface);border:1px solid var(--accent);color:var(--accent);padding:3px 14px;
+font:700 .9rem var(--mincho);letter-spacing:.05em}
+.chip.bad{border-color:var(--bad);color:var(--bad)}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
+a.card{--edge:var(--accent);position:relative;display:block;background:var(--surface);
+border:1px solid var(--edge);padding:14px 16px 30px;text-decoration:none;color:inherit;
+clip-path:polygon(0 0,calc(100% - var(--cut)) 0,100% var(--cut),100% 100%,0 100%);
+box-shadow:inset 0 0 28px rgba(209,18,46,.07)}
+a.card::after{content:"";position:absolute;top:-1px;right:-1px;width:var(--cut);height:var(--cut);
+background:linear-gradient(to top right,transparent calc(50% - 1px),var(--edge) calc(50% - 1px),
+var(--edge) calc(50% + 1px),transparent calc(50% + 1px))}
+a.card::before{content:"";position:absolute;left:0;right:0;bottom:0;height:12px;
+background:repeating-linear-gradient(-45deg,var(--edge) 0 9px,#05060c 9px 18px)}
+a.card:hover{background:rgba(24,18,44,.95)}
+a.card:has(.s-running){--edge:var(--ok)}
+a.card:has(.s-partial),a.card:has(.s-starting),a.card:has(.s-restarting){--edge:var(--warn)}
+a.card:has(.s-unhealthy),a.card:has(.s-unavailable){--edge:var(--bad)}
+a.card:has(.s-stopped){--edge:#6c6a82}
+.card .name{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;
+font:800 1.1rem var(--mincho);letter-spacing:.05em}
+.badge.s-running{background:var(--ok-bg);color:var(--ok)}
+.badge.s-stopped{background:#1c1b2b;color:#aaa6c0}
+.badge.s-partial,.badge.s-starting,.badge.s-restarting{background:var(--warn-bg);color:var(--warn)}
+.badge.s-unhealthy,.badge.s-unavailable{background:var(--bad-bg);color:var(--bad)}
+.meter{margin:7px 0}
+.meter .label{display:flex;justify-content:space-between;font-size:.85rem;color:var(--muted)}
+.meter .track{height:10px;background:var(--bar);border:1px solid var(--line);overflow:hidden}
+.meter .fill{height:100%;background:repeating-linear-gradient(90deg,var(--accent) 0 6px,transparent 6px 8px)}
+.meter .fill.hot{background:repeating-linear-gradient(90deg,var(--bad) 0 6px,transparent 6px 8px)}
 .split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}
-.pane{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
+.pane{position:relative;background:var(--surface);border:1px solid var(--accent);padding:12px 14px 22px;
+clip-path:polygon(0 0,calc(100% - var(--cut)) 0,100% var(--cut),100% 100%,0 100%);
+box-shadow:inset 0 0 28px rgba(209,18,46,.07)}
+.pane::before{content:"";position:absolute;left:0;right:0;bottom:0;height:8px;
+background:repeating-linear-gradient(-45deg,var(--accent) 0 9px,#05060c 9px 18px)}
 .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
 .toolbar form{margin:0;display:inline}
-.banner{background:#17304f;border:1px solid #28508a;border-radius:6px;padding:6px 10px;
-margin-bottom:10px;font-size:13px}
-textarea{width:100%;box-sizing:border-box;font:13px/1.4 ui-monospace,monospace;min-height:420px}
+.banner{margin-bottom:10px;font-size:.9rem;padding-top:14px}
+.banner.ok{background:var(--ok-bg);color:var(--ok)}
+textarea{width:100%;min-height:420px;font:13px/1.4 var(--mono)}
 .tabs>input{display:none}
-.tabs>label{display:inline-block;padding:5px 14px;border:1px solid var(--border);border-bottom:none;
-border-radius:6px 6px 0 0;cursor:pointer;background:var(--bg);color:var(--muted)}
-.tabs .tab{display:none;border:1px solid var(--border);padding:10px;margin-top:-1px}
+.tabs>label{display:inline-block;padding:5px 16px;border:1px solid var(--accent);border-bottom:none;
+cursor:pointer;background:rgba(8,10,22,.7);color:var(--accent);font:700 .9rem var(--mincho);
+letter-spacing:.05em;clip-path:polygon(0 0,calc(100% - 9px) 0,100% 9px,100% 100%,0 100%)}
+.tabs .tab{display:none;border:1px solid var(--line);padding:10px;margin-top:-1px}
 #t-compose:checked~.p-compose,#t-env:checked~.p-env{display:block}
-#t-compose:checked~label[for=t-compose],#t-env:checked~label[for=t-env]{background:var(--panel);
-color:var(--text);font-weight:600}
+#t-compose:checked~label[for=t-compose],#t-env:checked~label[for=t-env]{background:var(--accent);color:#0a0a10}
 table.env{border-collapse:collapse;width:100%}
-table.env td{border:0;border-bottom:1px solid var(--border);padding:4px}
-table.env input{width:100%;box-sizing:border-box}
-iframe.logs{width:100%;height:440px;border:1px solid var(--border);border-radius:6px;background:var(--code)}
-pre.log{margin:0;padding:8px;color:#d6dde9;background:var(--code);font:12px/1.4 ui-monospace,monospace;
-white-space:pre-wrap;word-break:break-all;border-radius:0}
+table.env td{border:0;border-bottom:1px solid var(--line);padding:4px}
+table.env input{width:100%}
+iframe.logs{width:100%;height:440px;border:1px solid var(--line);background:var(--code)}
+pre.log{margin:0;padding:8px;color:#d6dde9;background:var(--code);border:0;
+font:12px/1.4 var(--mono);white-space:pre-wrap;word-break:break-all}
 ul.versions{padding-left:18px;margin:6px 0}
 @media(max-width:900px){.split{grid-template-columns:1fr}}
 </style>"""
@@ -222,18 +248,29 @@ class StacksUI:
         label, css = summarize(rows)
         return label, css, rows
 
-    def _usage(self, stack: str) -> tuple[str, str]:
-        """(cpu, ram) text for a running stack; dashes when unknown."""
+    def _usage(self, stack: str) -> tuple[float, float, str] | None:
+        """(cpu %, memory %, memory text) of a running stack; None when unknown."""
         try:
             stats = self._ops.stats(stack)
         except ComposeError:
-            return "-", "-"
+            return None
         if not stats:
-            return "-", "-"
+            return None
         cpu = sum(_percent(str(s.get("CPUPerc", ""))) for s in stats)
         ram = sum(_used_bytes(str(s.get("MemUsage", ""))) for s in stats)
         mem_pct = sum(_percent(str(s.get("MemPerc", ""))) for s in stats)
-        return f"{cpu:.1f}%", f"{_human(ram)} ({mem_pct:.1f}%)"
+        return cpu, mem_pct, _human(ram)
+
+    @staticmethod
+    def _meter(label: str, text: str, percent: float, hot_at: float = 85.0) -> str:
+        width = max(0.0, min(100.0, percent))
+        hot = " hot" if percent >= hot_at else ""
+        return (
+            f"<div class=meter><div class=label><span>{_e(label)}</span><span>{_e(text)}</span></div>"
+            f"<div class=track role=progressbar aria-label='{_e(label)}' aria-valuemin=0 "
+            f"aria-valuemax=100 aria-valuenow={width:.0f}>"
+            f"<div class='fill{hot}' style='width:{width:.1f}%'></div></div></div>"
+        )
 
     # ---- entry point ------------------------------------------------------
     def handle(
@@ -270,24 +307,37 @@ class StacksUI:
 
     # ---- screens ----------------------------------------------------------
     def _list(self) -> Response:
-        cards = []
-        for name in self._stacks.list():
+        cards, counts = [], {"running": 0, "attention": 0, "stopped": 0}
+        names = self._stacks.list()
+        for name in names:
             label, css, _ = self._state(name)
-            cpu, ram = (
-                self._usage(name)
-                if css != "stopped" and css != "unavailable"
-                else ("-", "-")
-            )
+            usage = self._usage(name) if css not in ("stopped", "unavailable") else None
+            if css == "running":
+                counts["running"] += 1
+            elif css == "stopped":
+                counts["stopped"] += 1
+            else:
+                counts["attention"] += 1
+            if usage:
+                cpu, mem_pct, ram = usage
+                meters = self._meter("CPU", f"{cpu:.1f}%", cpu) + self._meter(
+                    "RAM", f"{ram} ({mem_pct:.1f}%)", mem_pct
+                )
+            else:
+                meters = self._meter("CPU", "-", 0) + self._meter("RAM", "-", 0)
             cards.append(
                 f"<a class=card href='/stacks/{_e(name)}'>"
                 f"<div class=name><span>{_e(name)}</span>"
-                f"<span class='badge s-{_e(css)}'>{_e(label)}</span></div>"
-                f"<div class=meta><span>CPU {_e(cpu)}</span><span>RAM {_e(ram)}</span></div></a>"
+                f"<span class='badge s-{_e(css)}'>{_e(label)}</span></div>{meters}</a>"
             )
-        body = (
-            f"<div class=cards>{''.join(cards) or '<p>no managed stacks</p>'}</div>"
-            "<p><a href='/'>home</a></p>"
+        bad = " bad" if counts["attention"] else ""
+        chips = (
+            f"<div class=summary><span class=chip>{len(names)} stacks</span>"
+            f"<span class=chip>{counts['running']} running</span>"
+            f"<span class=chip>{counts['stopped']} stopped</span>"
+            f"<span class='chip{bad}'>{counts['attention']} need attention</span></div>"
         )
+        body = f"{chips}<div class=cards>{''.join(cards) or '<p>no managed stacks</p>'}</div>"
         return self._page("Managed stacks", body, {"Refresh": LIST_REFRESH})
 
     def _toolbar(self, stack: str, csrf: str, label: str, css: str) -> str:
@@ -323,7 +373,9 @@ class StacksUI:
             for v in reversed(self._editor.versions(stack))
         )
         done = query.get("done", "")
-        banner = f"<div class=banner>{_e(done)}: done</div>" if done in ACTIONS else ""
+        banner = (
+            f"<div class='banner ok'>{_e(done)}: done</div>" if done in ACTIONS else ""
+        )
         editor = (
             f"<form method=post action='/stacks/{_e(stack)}/propose'>{self._csrf(csrf)}"
             "<div class=tabs>"
@@ -339,7 +391,7 @@ class StacksUI:
         )
         logs = f"<iframe class=logs title=logs src='/stacks/{_e(stack)}/logs?embed=1'></iframe>"
         body = (
-            f"<p><a href='/stacks'>&larr; stacks</a></p>{banner}"
+            f"{banner}"
             "<div class=split>"
             f"<div class=pane>{self._toolbar(stack, csrf, label, css)}{editor}</div>"
             f"<div class=pane><b>Logs</b> (newest first, refreshes every {LOG_REFRESH} s)"

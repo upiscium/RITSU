@@ -47,11 +47,34 @@ def _in(addr: Address, nets: tuple[Network, ...]) -> bool:
     return any(addr in n for n in nets)
 
 
-def _page(title: str, body: str) -> bytes:
+_NAV = (
+    ("stacks", "/stacks", "Stacks"),
+    ("catalog", "/catalog", "Catalog"),
+    ("clients", "/clients", "Clients"),
+    ("status", "/status", "Status"),
+)
+
+
+def _header(active: str, csrf: str, shown: frozenset[str]) -> str:
+    links = "".join(
+        f"<a href='{href}'{' aria-current=page' if key == active else ''}>{label}</a>"
+        for key, href, label in _NAV
+        if key in shown
+    )
+    return (
+        "<header class=top><a class=brand href='/'>RITSU Console</a>"
+        f"<nav>{links}</nav>"
+        "<form method=post action=/logout>"
+        f"<input type=hidden name=csrf value='{html.escape(csrf)}'>"
+        "<button>Sign out</button></form></header>"
+    )
+
+
+def _page(title: str, body: str, nav: str = "") -> bytes:
     return (
         "<!doctype html><html><head><meta charset=utf-8>"
         f"<title>{html.escape(title)}</title>{BASE_CSS}</head>"
-        f"<body><div class=wrap>{body}</div></body></html>"
+        f"<body>{nav}<div class=wrap>{body}</div></body></html>"
     ).encode()
 
 
@@ -317,6 +340,15 @@ class AdminWeb:
                 self._audit(event="logout", user=s.user, source_ip=ip)
                 self._redirect("/login", [self._set_cookie(COOKIE, "", https, 0)])
 
+            def _shown(self) -> frozenset[str]:
+                """Navigation entries for the screens that are actually enabled."""
+                shown = set()
+                if app.ui is not None:
+                    shown.add("stacks")
+                if app.catalog_ui is not None:
+                    shown |= {"catalog", "clients", "status"}
+                return frozenset(shown)
+
             def _stacks_ui(self, path: str, ip: str) -> None:
                 found = self._session(ip)
                 if found is None:
@@ -342,7 +374,10 @@ class AdminWeb:
                     k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()
                 }
                 res = ui.handle(self.command, path, query, form, s.user, s.csrf)
-                body = _page("ritsu admin", res.body) if res.body else b""
+                active = path.strip("/").split("/")[0]
+                embed = query.get("embed") == "1"
+                nav = "" if embed else _header(active, s.csrf, self._shown())
+                body = _page("ritsu admin", res.body, nav) if res.body else b""
                 self._send(res.status, body, res.headers)
 
             def _index(self, ip: str) -> None:
@@ -350,24 +385,16 @@ class AdminWeb:
                 if found is None:
                     return self._redirect("/login")
                 _, s = found
-                nav = (
-                    "<p><a href='/catalog'>catalog</a> | <a href='/clients'>clients</a> | "
-                    "<a href='/status'>gateway status</a></p>"
-                    if app.catalog_ui is not None
-                    else ""
-                )
                 stacks = "".join(
                     f"<li><a href='/stacks/{html.escape(n)}'>{html.escape(n)}</a></li>"
                     for n in app.stacks()
                 )
                 body = (
-                    f"<h1>ritsu admin</h1><p>signed in as {html.escape(s.user)}</p>"
+                    f"<h1>ritsu admin</h1><p class=muted>signed in as {html.escape(s.user)}</p>"
                     f"<h2>Managed stacks</h2><ul>{stacks}</ul>"
-                    f"{nav}"
-                    "<form method=post action=/logout>"
-                    f"<input type=hidden name=csrf value='{html.escape(s.csrf)}'>"
-                    "<button>Sign out</button></form>"
                 )
-                self._send(200, _page("ritsu admin", body))
+                self._send(
+                    200, _page("ritsu admin", body, _header("", s.csrf, self._shown()))
+                )
 
         return Handler
