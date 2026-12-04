@@ -18,7 +18,19 @@ _SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 _ENV_PASSTHROUGH = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG", "XDG_RUNTIME_DIR")
 MAX_OUTPUT = 8 * 1024 * 1024
 MAX_TAIL = 1000
-VERBS = ("config", "ps", "logs", "pull", "build", "up", "images")
+VERBS = (
+    "config",
+    "ps",
+    "logs",
+    "pull",
+    "build",
+    "up",
+    "images",
+    "stop",
+    "restart",
+    "down",
+    "stats",
+)
 
 
 class HelperError(ComposeError):
@@ -47,6 +59,7 @@ class DockerCompose:
         self._docker = docker_bin
         t = {"config": 60, "ps": 60, "logs": 60, "images": 60}
         t |= {"pull": 900, "build": 1800, "up": 900}
+        t |= {"stop": 180, "restart": 300, "down": 300, "stats": 60}
         self._timeouts = t | (timeouts or {})
 
     # -- validation -----------------------------------------------------
@@ -224,7 +237,62 @@ class DockerCompose:
         cmd = self._base(d, files, None) + ["up", "-d"] + svcs
         return self._run("up", d, cmd)
 
+    def stop(self, stack: Any, services: Any = None) -> str:
+        d = self._stack_dir(stack)
+        cmd = (
+            self._base(d, [self._active_compose(d)], None)
+            + ["stop"]
+            + _services(services)
+        )
+        return self._run("stop", d, cmd)
 
+    def restart(self, stack: Any, services: Any = None) -> str:
+        d = self._stack_dir(stack)
+        cmd = (
+            self._base(d, [self._active_compose(d)], None)
+            + ["restart"]
+            + _services(services)
+        )
+        return self._run("restart", d, cmd)
+
+    def down(self, stack: Any) -> str:
+        """Remove the stack's containers and networks. Never volumes, images or orphans."""
+        d = self._stack_dir(stack)
+        cmd = self._base(d, [self._active_compose(d)], None) + ["down"]
+        return self._run("down", d, cmd)
+
+    def stats(self, stack: Any) -> list[dict[str, Any]]:
+        """One-shot CPU / memory of the stack's running containers (never streams)."""
+        d = self._stack_dir(stack)
+        running: dict[str, str] = {}
+        for row in self.ps(stack):
+            cid, state = row.get("ID"), row.get("State")
+            if (
+                state == "running"
+                and isinstance(cid, str)
+                and _CONTAINER_ID_RE.fullmatch(cid)
+            ):
+                running[cid] = str(row.get("Service", ""))
+        if not running:
+            return []
+        cmd = [self._docker, "stats", "--no-stream", "--format", "{{json .}}"]
+        out = self._run("stats", d, cmd + list(running))
+        result: list[dict[str, Any]] = []
+        for rec in _json_records(out):
+            short = str(rec.get("ID", ""))
+            service = next((s for c, s in running.items() if c.startswith(short)), "")
+            result.append(
+                {
+                    "Service": service,
+                    "CPUPerc": str(rec.get("CPUPerc", "")),
+                    "MemUsage": str(rec.get("MemUsage", "")),
+                    "MemPerc": str(rec.get("MemPerc", "")),
+                }
+            )
+        return result
+
+
+_CONTAINER_ID_RE = re.compile(r"^[0-9a-f]{12,64}$")
 _IMAGE_ID_RE = re.compile(r"^(sha256:)?[0-9a-f]{12,64}$")
 
 

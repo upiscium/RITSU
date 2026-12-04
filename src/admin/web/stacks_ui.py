@@ -1,4 +1,4 @@
-"""Stack screens: status, logs, compose/.env editing, update, rollback.
+"""Stack screens: cards, split editor / logs, lifecycle buttons, update, rollback.
 
 Rendering rules: everything is HTML-escaped; ``.env`` values of secret-looking keys
 are never rendered (the form carries the mask, which means "unchanged"); logs are
@@ -26,6 +26,7 @@ from src.admin.editor import (
     StackEditor,
     StaleProposal,
 )
+from src.admin.locks import stack_lock
 from src.admin.stacks import ManagedStacks, NotManaged
 from src.admin.update import Updater
 
@@ -33,9 +34,133 @@ _SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 PROPOSAL_TTL = 600.0
 
 
+ACTIONS = ("up", "stop", "restart", "down")
+# The detail page embeds the live log pane (same origin only); everything else stays frame-less.
+DETAIL_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+    "frame-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+)
+EMBED_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; "
+        "base-uri 'none'"
+    ),
+    "X-Frame-Options": "SAMEORIGIN",
+}
+DARK_BODY = "<style>body{background:#10151f}</style>"
+LIST_REFRESH = "15"
+LOG_REFRESH = "5"
+
+CSS = """<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#f4f5f7;color:#1c2330}
+.wrap{padding:16px 24px}
+h1{font-size:20px;margin:0 0 12px}
+a{color:#2557b8}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
+a.card{display:block;background:#fff;border:1px solid #d5d9e0;border-radius:10px;padding:14px 16px;
+text-decoration:none;color:inherit}
+a.card:hover{border-color:#2557b8;box-shadow:0 1px 6px #2557b822}
+.card .name{font-weight:600;font-size:16px;margin-bottom:8px;display:flex;justify-content:space-between}
+.meta{font-size:13px;color:#4a5568;display:flex;gap:16px;margin-top:6px}
+.badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600}
+.s-running{background:#d9f2e0;color:#14612c}.s-stopped{background:#e7e9ee;color:#4a5568}
+.s-partial,.s-starting,.s-restarting{background:#fff0c9;color:#7a5200}
+.s-unhealthy,.s-unavailable{background:#fbdada;color:#8a1c1c}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}
+.pane{background:#fff;border:1px solid #d5d9e0;border-radius:10px;padding:12px 14px}
+.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.toolbar form{margin:0;display:inline}
+button{font:inherit;padding:5px 12px;border:1px solid #b9c0cc;border-radius:6px;background:#f7f8fa;cursor:pointer}
+button:hover{background:#e9edf3}
+button.primary{background:#2557b8;border-color:#2557b8;color:#fff}
+.banner{background:#e1efff;border:1px solid #b6d3fb;border-radius:6px;padding:6px 10px;margin-bottom:10px;font-size:13px}
+textarea{width:100%;box-sizing:border-box;font:13px/1.4 ui-monospace,monospace;min-height:420px}
+.tabs>input{display:none}
+.tabs>label{display:inline-block;padding:5px 14px;border:1px solid #d5d9e0;border-bottom:none;
+border-radius:6px 6px 0 0;cursor:pointer;background:#eef0f4}
+.tabs .tab{display:none;border:1px solid #d5d9e0;padding:10px;margin-top:-1px}
+#t-compose:checked~.p-compose,#t-env:checked~.p-env{display:block}
+#t-compose:checked~label[for=t-compose],#t-env:checked~label[for=t-env]{background:#fff;font-weight:600}
+table.env{border-collapse:collapse;width:100%}
+table.env td{border-bottom:1px solid #eceef2;padding:4px}
+table.env input{width:100%;box-sizing:border-box}
+iframe.logs{width:100%;height:440px;border:1px solid #d5d9e0;border-radius:6px;background:#10151f}
+pre.log{margin:0;padding:8px;color:#d6dde9;background:#10151f;font:12px/1.4 ui-monospace,monospace;
+white-space:pre-wrap;word-break:break-all}
+ul.versions{padding-left:18px;margin:6px 0}
+@media(max-width:900px){.split{grid-template-columns:1fr}}
+</style>"""
+
+
 class StackOps(Protocol):
     def ps(self, stack: str) -> list[dict[str, Any]]: ...
+    def stats(self, stack: str) -> list[dict[str, Any]]: ...
     def logs(self, stack: str, service: str | None = None, tail: int = 200) -> str: ...
+    def stop(self, stack: str, services: list[str] | None = None) -> str: ...
+    def restart(self, stack: str, services: list[str] | None = None) -> str: ...
+    def down(self, stack: str) -> str: ...
+    def up(
+        self,
+        stack: str,
+        services: list[str] | None = None,
+        override_file: str | None = None,
+    ) -> str: ...
+
+
+_UNITS = {
+    "b": 1,
+    "kb": 1000,
+    "kib": 1024,
+    "mb": 1000**2,
+    "mib": 1024**2,
+    "gb": 1000**3,
+    "gib": 1024**3,
+}
+
+
+def _percent(value: str) -> float:
+    try:
+        return float(value.strip().rstrip("%"))
+    except ValueError:
+        return 0.0
+
+
+def _used_bytes(usage: str) -> float:
+    """``"45.2MiB / 15.6GiB"`` -> bytes used (0 when unparseable)."""
+    m = re.match(r"\s*([0-9.]+)\s*([A-Za-z]+)", usage)
+    if not m or m.group(2).lower() not in _UNITS:
+        return 0.0
+    try:
+        return float(m.group(1)) * _UNITS[m.group(2).lower()]
+    except ValueError:
+        return 0.0
+
+
+def _human(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GiB"
+
+
+def summarize(rows: list[dict[str, Any]]) -> tuple[str, str]:
+    """(label, css class) for the whole stack from ``compose ps`` rows."""
+    if not rows:
+        return "stopped", "stopped"
+    states = [str(r.get("State", "")) for r in rows]
+    health = [str(r.get("Health") or "") for r in rows]
+    if "restarting" in states:
+        return "restarting", "restarting"
+    if all(s == "running" for s in states):
+        if "unhealthy" in health:
+            return "unhealthy", "unhealthy"
+        if "starting" in health:
+            return "starting", "starting"
+        return "running", "running"
+    if "running" in states:
+        return "partial", "partial"
+    return "stopped", "stopped"
 
 
 @dataclass(frozen=True)
@@ -57,12 +182,14 @@ class StacksUI:
         updater: Updater,
         ops: StackOps,
         clock: Callable[[], float],
+        audit: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._stacks = stacks
         self._editor = editor
         self._updater = updater
         self._ops = ops
         self._clock = clock
+        self._audit = audit or (lambda event: None)
         self._pending: dict[str, tuple[Proposal, str, float]] = {}
         self._lock = threading.Lock()
 
@@ -72,8 +199,12 @@ class StacksUI:
 
     # ---- helpers --------------------------------------------------------
     @staticmethod
-    def _page(title: str, body: str) -> Response:
-        return Response(200, f"<h1>{_e(title)}</h1>{body}")
+    def _page(title: str, body: str, headers: dict[str, str] | None = None) -> Response:
+        return Response(
+            200,
+            f"{CSS}<div class=wrap><h1>{_e(title)}</h1>{body}</div>",
+            headers or {},
+        )
 
     @staticmethod
     def _csrf(token: str) -> str:
@@ -88,20 +219,26 @@ class StacksUI:
         except envfile.EnvError:
             return set()
 
-    def _status_table(self, stack: str) -> str:
+    def _state(self, stack: str) -> tuple[str, str, list[dict[str, Any]]]:
         try:
             rows = self._ops.ps(stack)
-        except ComposeError as exc:
-            return f"<p>status unavailable: {_e(exc)}</p>"
-        if not rows:
-            return "<p>no containers</p>"
-        head = "<tr><th>service</th><th>state</th><th>health</th></tr>"
-        body = "".join(
-            f"<tr><td>{_e(r.get('Service', '?'))}</td><td>{_e(r.get('State', '?'))}</td>"
-            f"<td>{_e(r.get('Health') or '-')}</td></tr>"
-            for r in rows
-        )
-        return f"<table border=1>{head}{body}</table>"
+        except ComposeError:
+            return "unavailable", "unavailable", []
+        label, css = summarize(rows)
+        return label, css, rows
+
+    def _usage(self, stack: str) -> tuple[str, str]:
+        """(cpu, ram) text for a running stack; dashes when unknown."""
+        try:
+            stats = self._ops.stats(stack)
+        except ComposeError:
+            return "-", "-"
+        if not stats:
+            return "-", "-"
+        cpu = sum(_percent(str(s.get("CPUPerc", ""))) for s in stats)
+        ram = sum(_used_bytes(str(s.get("MemUsage", ""))) for s in stats)
+        mem_pct = sum(_percent(str(s.get("MemPerc", ""))) for s in stats)
+        return f"{cpu:.1f}%", f"{_human(ram)} ({mem_pct:.1f}%)"
 
     # ---- entry point ------------------------------------------------------
     def handle(
@@ -125,8 +262,9 @@ class StacksUI:
             return Response(404, "<p>not found</p>")
         action = parts[2] if len(parts) == 3 else ""
         routes: dict[tuple[str, str], Callable[[], Response]] = {
-            ("GET", ""): lambda: self._detail(stack, csrf),
+            ("GET", ""): lambda: self._detail(stack, csrf, query),
             ("GET", "logs"): lambda: self._logs(stack, query),
+            ("POST", "action"): lambda: self._action(stack, form, user),
             ("POST", "propose"): lambda: self._propose(stack, form, user, csrf),
             ("POST", "apply"): lambda: self._apply(stack, form, user),
             ("POST", "rollback"): lambda: self._rollback(stack, form, user),
@@ -137,19 +275,50 @@ class StacksUI:
 
     # ---- screens ----------------------------------------------------------
     def _list(self) -> Response:
-        items = "".join(
-            f"<li><a href='/stacks/{_e(n)}'>{_e(n)}</a></li>"
-            for n in self._stacks.list()
+        cards = []
+        for name in self._stacks.list():
+            label, css, _ = self._state(name)
+            cpu, ram = (
+                self._usage(name)
+                if css != "stopped" and css != "unavailable"
+                else ("-", "-")
+            )
+            cards.append(
+                f"<a class=card href='/stacks/{_e(name)}'>"
+                f"<div class=name><span>{_e(name)}</span>"
+                f"<span class='badge s-{_e(css)}'>{_e(label)}</span></div>"
+                f"<div class=meta><span>CPU {_e(cpu)}</span><span>RAM {_e(ram)}</span></div></a>"
+            )
+        body = (
+            f"<div class=cards>{''.join(cards) or '<p>no managed stacks</p>'}</div>"
+            "<p><a href='/'>home</a></p>"
         )
-        return self._page(
-            "Managed stacks", f"<ul>{items}</ul><p><a href='/'>home</a></p>"
+        return self._page("Managed stacks", body, {"Refresh": LIST_REFRESH})
+
+    def _toolbar(self, stack: str, csrf: str, label: str, css: str) -> str:
+        def button(op: str, text: str, cls: str = "") -> str:
+            return (
+                f"<form method=post action='/stacks/{_e(stack)}/action'>{self._csrf(csrf)}"
+                f"<input type=hidden name=op value='{op}'>"
+                f"<button class='{cls}'>{text}</button></form>"
+            )
+
+        return (
+            "<div class=toolbar>"
+            f"<span class='badge s-{_e(css)}'>{_e(label)}</span>"
+            f"{button('up', 'Up', 'primary')}{button('restart', 'Restart')}"
+            f"{button('stop', 'Stop')}{button('down', 'Down')}"
+            f"<form method=post action='/stacks/{_e(stack)}/update'>{self._csrf(csrf)}"
+            "<button title='Pull, rebuild and restart (rolls back on failure)'>Update</button></form>"
+            "</div>"
         )
 
-    def _detail(self, stack: str, csrf: str) -> Response:
+    def _detail(self, stack: str, csrf: str, query: dict[str, str]) -> Response:
         view = self._editor.view(stack)
+        label, css, _ = self._state(stack)
         env_rows = "".join(
-            f"<tr><td>{_e(k)}</td><td><input name='env:{_e(k)}' value='{_e(v)}'> "
-            f"<label><input type=checkbox name='del:{_e(k)}' value=1> delete</label></td></tr>"
+            f"<tr><td>{_e(k)}</td><td><input name='env:{_e(k)}' value='{_e(v)}'></td>"
+            f"<td><label><input type=checkbox name='del:{_e(k)}' value=1> delete</label></td></tr>"
             for k, v in view.env_masked
         )
         versions = "".join(
@@ -158,21 +327,33 @@ class StacksUI:
             "<button>Roll back to this</button></form></li>"
             for v in reversed(self._editor.versions(stack))
         )
-        body = (
-            f"<p><a href='/stacks'>stacks</a> | <a href='/stacks/{_e(stack)}/logs'>logs</a></p>"
-            f"<h2>Status</h2>{self._status_table(stack)}"
-            f"<h2>Edit</h2><form method=post action='/stacks/{_e(stack)}/propose'>"
-            f"{self._csrf(csrf)}"
-            f"<p>compose file</p><textarea name=compose_text rows=24 cols=100>{_e(view.compose_text)}</textarea>"
-            "<p>.env (secret values are masked; leave the mask to keep a value)</p>"
-            f"<table border=1>{env_rows}</table>"
+        done = query.get("done", "")
+        banner = f"<div class=banner>{_e(done)}: done</div>" if done in ACTIONS else ""
+        editor = (
+            f"<form method=post action='/stacks/{_e(stack)}/propose'>{self._csrf(csrf)}"
+            "<div class=tabs>"
+            "<input type=radio name=tab id=t-compose checked><label for=t-compose>compose.yml</label>"
+            "<input type=radio name=tab id=t-env><label for=t-env>.env</label>"
+            f"<div class='tab p-compose'><textarea name=compose_text spellcheck=false>{_e(view.compose_text)}</textarea></div>"
+            "<div class='tab p-env'>"
+            "<p>Secret values are masked: leave the mask to keep a value.</p>"
+            f"<table class=env>{env_rows}</table>"
             "<p>add: <input name=new_key placeholder=KEY> <input name=new_value placeholder=value></p>"
-            "<button>Validate and preview</button></form>"
-            f"<h2>Update</h2><form method=post action='/stacks/{_e(stack)}/update'>"
-            f"{self._csrf(csrf)}<button>Pull, rebuild and restart (rolls back on failure)</button></form>"
-            f"<h2>Versions</h2><ul>{versions or '<li>none</li>'}</ul>"
+            "</div></div>"
+            "<p><button class=primary>Validate and preview</button></p></form>"
         )
-        return self._page(f"Stack {stack}", body)
+        logs = f"<iframe class=logs title=logs src='/stacks/{_e(stack)}/logs?embed=1'></iframe>"
+        body = (
+            f"<p><a href='/stacks'>&larr; stacks</a></p>{banner}"
+            "<div class=split>"
+            f"<div class=pane>{self._toolbar(stack, csrf, label, css)}{editor}</div>"
+            f"<div class=pane><b>Logs</b> (newest first, refreshes every {LOG_REFRESH} s)"
+            f"{logs}<h3>Versions</h3><ul class=versions>{versions or '<li>none</li>'}</ul></div>"
+            "</div>"
+        )
+        return self._page(
+            f"Stack {stack}", body, {"Content-Security-Policy": DETAIL_CSP}
+        )
 
     def _logs(self, stack: str, query: dict[str, str]) -> Response:
         service = query.get("service") or None
@@ -184,15 +365,74 @@ class StacksUI:
             return Response(400, "<p>invalid tail</p>")
         if not 1 <= tail <= 1000:
             return Response(400, "<p>invalid tail</p>")
+        embed = query.get("embed") == "1"
         try:
             text = self._ops.logs(stack, service, tail)
         except ComposeError as exc:
+            if embed:
+                return Response(
+                    200,
+                    f"{CSS}{DARK_BODY}<pre class=log>unavailable: {_e(exc)}</pre>",
+                    {**EMBED_HEADERS, "Refresh": LOG_REFRESH},
+                )
             return self._page(f"Logs {stack}", f"<p>unavailable: {_e(exc)}</p>")
         text = envfile.scrub(text, self._secrets(stack), limit=1_000_000)
+        if embed:
+            newest_first = "\n".join(reversed(text.splitlines()))
+            return Response(
+                200,
+                f"{CSS}{DARK_BODY}<pre class=log>{_e(newest_first)}</pre>",
+                {**EMBED_HEADERS, "Refresh": LOG_REFRESH},
+            )
         return self._page(
             f"Logs {stack}",
             f"<p><a href='/stacks/{_e(stack)}'>back</a></p><pre>{_e(text)}</pre>",
         )
+
+    # ---- lifecycle ----------------------------------------------------------
+    def _action(self, stack: str, form: dict[str, str], user: str) -> Response:
+        op = form.get("op", "")
+        if op not in ACTIONS:
+            return Response(400, "<p>unknown action</p>")
+        if op == "down" and form.get("confirm") != "1":
+            return self._page(
+                f"Down {stack}?",
+                "<p>This removes the stack's containers and networks. Volumes and images "
+                "are kept; <b>Up</b> recreates the containers.</p>"
+                f"<form method=post action='/stacks/{_e(stack)}/action'>"
+                f"<input type=hidden name=csrf value='{_e(form.get('csrf', ''))}'>"
+                "<input type=hidden name=op value=down><input type=hidden name=confirm value=1>"
+                "<button class=primary>Remove containers</button></form>"
+                f"<p><a href='/stacks/{_e(stack)}'>cancel</a></p>",
+            )
+        try:
+            with stack_lock(self._stacks.path(stack)):
+                getattr(self._ops, op)(stack)
+        except StackBusy:
+            return Response(409, "<p>another operation is running on this stack</p>")
+        except ComposeError as exc:
+            self._audit(
+                {
+                    "event": "stack_action",
+                    "stack": stack,
+                    "actor": user,
+                    "result": f"{op}:failed",
+                }
+            )
+            msg = envfile.scrub(str(exc), self._secrets(stack), limit=2000)
+            return self._page(
+                f"{op} failed",
+                f"<p>{_e(msg)}</p><p><a href='/stacks/{_e(stack)}'>back</a></p>",
+            )
+        self._audit(
+            {
+                "event": "stack_action",
+                "stack": stack,
+                "actor": user,
+                "result": f"{op}:ok",
+            }
+        )
+        return Response(303, "", {"Location": f"/stacks/{stack}?done={op}"})
 
     # ---- editing ------------------------------------------------------------
     def _propose(
