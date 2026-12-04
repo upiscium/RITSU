@@ -9,6 +9,7 @@ import re
 import secrets
 import threading
 from collections.abc import Iterator
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -434,6 +435,55 @@ def test_disabling_a_client_stops_its_tokens(env: Env) -> None:
     assert env.auth.authenticate(token.group(1)) is None
     assert c.post("/clients/muse/enable")[0] == 200
     assert env.auth.authenticate(token.group(1)) is not None
+
+
+class _FormNesting(HTMLParser):
+    """Finds <form> inside <form>: browsers drop the inner start tag, so the inner buttons
+    submit the OUTER form and the first </form> closes it (the top row's button broke)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.nested = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "form":
+            self.nested += self.depth > 0
+            self.depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self.depth -= 1
+
+
+def test_the_nesting_check_catches_the_old_markup() -> None:
+    parser = _FormNesting()
+    parser.feed(
+        "<form><table><tr><td><form><button>x</button></form></td></tr></table></form>"
+    )
+    assert parser.nested == 1
+
+
+def assert_no_nested_forms(page: str) -> None:
+    parser = _FormNesting()
+    parser.feed(page)
+    assert parser.nested == 0 and parser.depth == 0
+
+
+def test_no_page_nests_forms_and_the_top_published_tool_can_be_unpublished(
+    env: Env,
+) -> None:
+    c = env.client()
+    env.register(c)
+    assert c.post("/catalog/netbox/approve", **{"tool:read": "1"})[0] == 200
+    c.post("/clients/create", client_id="muse", name="Muse", kind="muse")
+    for path in ("/catalog", "/catalog/netbox", "/clients", "/clients/muse"):
+        assert_no_nested_forms(c.req("GET", path)[1])
+    # mixed state: one published (first row) and one awaiting approval
+    body = c.req("GET", "/catalog/netbox")[1]
+    assert "form=approve" in body and "<button form=approve>" in body
+    assert body.index("Unpublish") < body.index("form=approve name=")
+    assert c.post("/catalog/netbox/unpublish", tool="read")[0] == 200
 
 
 def test_rules_are_validated_scoped_to_the_client_and_decide_access(env: Env) -> None:

@@ -243,7 +243,12 @@ class CatalogUI:
             )
             if t.name in pending:
                 state = "awaiting approval"
-                action = f"<label><input type=checkbox name='tool:{_e(t.name)}' value=1> approve</label>"
+                # The approve form sits outside the table (forms cannot nest: the checkbox
+                # belongs to it through the form attribute).
+                action = (
+                    f"<label><input type=checkbox form=approve name='tool:{_e(t.name)}' "
+                    "value=1> approve</label>"
+                )
             else:
                 state = "published"
                 action = (
@@ -264,10 +269,10 @@ class CatalogUI:
             "<button>Preview the live upstream answer (saves nothing)</button></form> "
             f"<form method=post action='{base}/refresh' style='display:inline'>{self._csrf(csrf)}"
             "<button>Refresh the catalog (new/changed tools stay unpublished)</button></form>"
-            f"<form method=post action='{base}/approve'>{self._csrf(csrf)}"
+            f"<form id=approve method=post action='{base}/approve'>{self._csrf(csrf)}</form>"
             "<table border=1><tr><th>tool</th><th>effect</th><th>state</th><th>hash</th>"
             f"<th>description</th><th></th></tr>{''.join(rows)}</table>"
-            "<button>Approve the selected tools</button></form>"
+            "<button form=approve>Approve the selected tools</button>"
         )
         return self._page(f"Server {server}", body)
 
