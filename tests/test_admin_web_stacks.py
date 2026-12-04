@@ -679,3 +679,13 @@ def test_a_busy_stack_refuses_the_operation(env: Env) -> None:
     with stack_lock(env.root / "netbox"):
         status, _, _ = c.req("POST", "/stacks/netbox/action", form_for(c, op="stop"))
     assert status == 409
+
+
+def test_every_screen_uses_the_dark_theme(env: Env) -> None:
+    c = env.client()
+    anonymous = Client(env.port)
+    _, login, _ = anonymous.req("GET", "/login")
+    for page in (login, c.req("GET", "/stacks")[1], c.req("GET", "/stacks/netbox")[1]):
+        assert "color-scheme:dark" in page
+    _, logs, _ = c.req("GET", "/stacks/netbox/logs?embed=1")
+    assert "color-scheme:dark" in logs  # the embedded pane too

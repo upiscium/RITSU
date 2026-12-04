@@ -47,46 +47,41 @@ EMBED_HEADERS = {
     ),
     "X-Frame-Options": "SAMEORIGIN",
 }
-DARK_BODY = "<style>body{background:#10151f}</style>"
+DARK_BODY = "<style>.wrap{padding:0}body{background:#0b0f15}</style>"
 LIST_REFRESH = "15"
 LOG_REFRESH = "5"
 
 CSS = """<style>
-body{font-family:system-ui,sans-serif;margin:0;background:#f4f5f7;color:#1c2330}
-.wrap{padding:16px 24px}
-h1{font-size:20px;margin:0 0 12px}
-a{color:#2557b8}
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
-a.card{display:block;background:#fff;border:1px solid #d5d9e0;border-radius:10px;padding:14px 16px;
-text-decoration:none;color:inherit}
-a.card:hover{border-color:#2557b8;box-shadow:0 1px 6px #2557b822}
+a.card{display:block;background:var(--panel);border:1px solid var(--border);border-radius:10px;
+padding:14px 16px;text-decoration:none;color:inherit}
+a.card:hover{border-color:var(--link);box-shadow:0 1px 8px #7fb0ff22}
 .card .name{font-weight:600;font-size:16px;margin-bottom:8px;display:flex;justify-content:space-between}
-.meta{font-size:13px;color:#4a5568;display:flex;gap:16px;margin-top:6px}
+.meta{font-size:13px;color:var(--muted);display:flex;gap:16px;margin-top:6px}
 .badge{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:600}
-.s-running{background:#d9f2e0;color:#14612c}.s-stopped{background:#e7e9ee;color:#4a5568}
-.s-partial,.s-starting,.s-restarting{background:#fff0c9;color:#7a5200}
-.s-unhealthy,.s-unavailable{background:#fbdada;color:#8a1c1c}
+.s-running{background:#17402a;color:#86e3a6}.s-stopped{background:#2a303b;color:#aab4c3}
+.s-partial,.s-starting,.s-restarting{background:#4a3a10;color:#f2c768}
+.s-unhealthy,.s-unavailable{background:#4d1f1f;color:#ff9f9f}
 .split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}
-.pane{background:#fff;border:1px solid #d5d9e0;border-radius:10px;padding:12px 14px}
+.pane{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:12px 14px}
 .toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
 .toolbar form{margin:0;display:inline}
-button{font:inherit;padding:5px 12px;border:1px solid #b9c0cc;border-radius:6px;background:#f7f8fa;cursor:pointer}
-button:hover{background:#e9edf3}
-button.primary{background:#2557b8;border-color:#2557b8;color:#fff}
-.banner{background:#e1efff;border:1px solid #b6d3fb;border-radius:6px;padding:6px 10px;margin-bottom:10px;font-size:13px}
+.banner{background:#17304f;border:1px solid #28508a;border-radius:6px;padding:6px 10px;
+margin-bottom:10px;font-size:13px}
 textarea{width:100%;box-sizing:border-box;font:13px/1.4 ui-monospace,monospace;min-height:420px}
 .tabs>input{display:none}
-.tabs>label{display:inline-block;padding:5px 14px;border:1px solid #d5d9e0;border-bottom:none;
-border-radius:6px 6px 0 0;cursor:pointer;background:#eef0f4}
-.tabs .tab{display:none;border:1px solid #d5d9e0;padding:10px;margin-top:-1px}
+.tabs>label{display:inline-block;padding:5px 14px;border:1px solid var(--border);border-bottom:none;
+border-radius:6px 6px 0 0;cursor:pointer;background:var(--bg);color:var(--muted)}
+.tabs .tab{display:none;border:1px solid var(--border);padding:10px;margin-top:-1px}
 #t-compose:checked~.p-compose,#t-env:checked~.p-env{display:block}
-#t-compose:checked~label[for=t-compose],#t-env:checked~label[for=t-env]{background:#fff;font-weight:600}
+#t-compose:checked~label[for=t-compose],#t-env:checked~label[for=t-env]{background:var(--panel);
+color:var(--text);font-weight:600}
 table.env{border-collapse:collapse;width:100%}
-table.env td{border-bottom:1px solid #eceef2;padding:4px}
+table.env td{border:0;border-bottom:1px solid var(--border);padding:4px}
 table.env input{width:100%;box-sizing:border-box}
-iframe.logs{width:100%;height:440px;border:1px solid #d5d9e0;border-radius:6px;background:#10151f}
-pre.log{margin:0;padding:8px;color:#d6dde9;background:#10151f;font:12px/1.4 ui-monospace,monospace;
-white-space:pre-wrap;word-break:break-all}
+iframe.logs{width:100%;height:440px;border:1px solid var(--border);border-radius:6px;background:var(--code)}
+pre.log{margin:0;padding:8px;color:#d6dde9;background:var(--code);font:12px/1.4 ui-monospace,monospace;
+white-space:pre-wrap;word-break:break-all;border-radius:0}
 ul.versions{padding-left:18px;margin:6px 0}
 @media(max-width:900px){.split{grid-template-columns:1fr}}
 </style>"""
@@ -202,7 +197,7 @@ class StacksUI:
     def _page(title: str, body: str, headers: dict[str, str] | None = None) -> Response:
         return Response(
             200,
-            f"{CSS}<div class=wrap><h1>{_e(title)}</h1>{body}</div>",
+            f"{CSS}<h1>{_e(title)}</h1>{body}",
             headers or {},
         )
 

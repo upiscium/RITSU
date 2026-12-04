@@ -26,6 +26,7 @@ from .auth import CredentialStore, SessionStore, Throttle
 from .catalog_ui import CatalogUI
 from .config import Address, Network, WebConfig
 from .stacks_ui import StacksUI
+from .theme import BASE_CSS
 
 COOKIE = "ritsu_admin_session"
 LOGIN_CSRF_COOKIE = "ritsu_admin_login"
@@ -49,7 +50,8 @@ def _in(addr: Address, nets: tuple[Network, ...]) -> bool:
 def _page(title: str, body: str) -> bytes:
     return (
         "<!doctype html><html><head><meta charset=utf-8>"
-        f"<title>{html.escape(title)}</title></head><body>{body}</body></html>"
+        f"<title>{html.escape(title)}</title>{BASE_CSS}</head>"
+        f"<body><div class=wrap>{body}</div></body></html>"
     ).encode()
 
 
