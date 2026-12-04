@@ -9,7 +9,7 @@ One connector for every server behind RITSU. Adapted from custom.netbox; deliber
 - The server is chosen with --server; the URL path comes from the fixed SERVERS table below, never
   from user input. ALLOWED_TOOLS is per server and fail-closed (a second gate after RITSU's own
   approval and allow rules).
-- Requests go through the runtime tailnet tunnel proxy (HTTPS_PROXY with the port replaced by 3130).
+- Requests go through the runtime tailnet tunnel proxy (HTTPS_PROXY with the port replaced by 3130), over HTTPS.
   The proxy value embeds a runtime credential and is never printed.
 - Gateway refusals are reported as such (status class / reason), so "RITSU side or upstream side"
   can be told apart.
@@ -27,9 +27,10 @@ import urllib.request
 from pathlib import Path
 
 PROVIDER = "custom.ritsu"
-# Fixed gateway address (plain HTTP over the tailnet). Fill in at install time; pick ONE form
-# (tailnet IP literal or MagicDNS name) and keep it: each form needs its own first-use approval.
-GATEWAY = "http://<tailnet-host>:8080"
+# Fixed gateway address: HTTPS (port 443) on a registered host NAME, through the shared TLS front.
+# The platform credential is substituted only for a registered HTTPS host name (no IP literal, no
+# plain HTTP, no other port). Fill in at install time and keep it.
+GATEWAY = "https://<gateway-host-name>"
 # server name -> path under the gateway (RITSU endpoint). Server names are fixed here.
 SERVERS: dict[str, str] = {
     "netbox": "/netbox/mcp",
@@ -130,11 +131,11 @@ def endpoint_for(server: str) -> str:
     u = urllib.parse.urlsplit(url)
     base = urllib.parse.urlsplit(GATEWAY)
     if (
-        u.scheme != "http"
+        u.scheme != "https"
         or not base.hostname
         or base.hostname.startswith("<")
         or u.hostname != base.hostname
-        or u.port != 8080
+        or u.port not in (None, 443)
         or u.username
         or u.password
         or u.query
@@ -152,10 +153,10 @@ class Client:
         self.auth = bearer()
         proxy = tunnel_proxy()
         handlers = [NoRedirect()]
-        if proxy:
-            handlers.insert(0, urllib.request.ProxyHandler({"http": proxy}))
-        else:
-            handlers.insert(0, urllib.request.ProxyHandler({}))
+        # HTTPS goes through the proxy with CONNECT; the certificate is verified as usual.
+        handlers.insert(
+            0, urllib.request.ProxyHandler({"https": proxy} if proxy else {})
+        )
         self.opener = urllib.request.build_opener(*handlers)
         self.session = None
         self.protocol = "2025-11-25"
