@@ -337,21 +337,24 @@ def test_up_refuses_a_config_that_violates_the_policy(env: Any) -> None:
     assert fake.calls()[-1].endswith("up -d")
 
 
-def test_lifecycle_verbs_build_fixed_commands_and_never_touch_volumes(env: Any) -> None:
+def test_lifecycle_verbs_build_fixed_commands_and_cannot_remove_anything(
+    env: Any,
+) -> None:
     dc, fake, d = env
     dc.stop("netbox")
     dc.restart("netbox")
-    dc.down("netbox")
-    stop, restart, down = fake.calls()[-3:]
+    stop, restart = fake.calls()[-2:]
     assert stop.endswith(f"compose --project-directory {d} -f {d}/compose.yml stop")
-    assert restart.endswith("restart") and down.endswith("compose.yml down")
-    assert "-v" not in down.split() and "--volumes" not in down and "--rmi" not in down
+    assert restart.endswith("restart")
+    assert not hasattr(
+        dc, "down"
+    )  # nothing in the helper can remove containers or volumes
     dc.restart("netbox", ["app"])
     assert fake.calls()[-1].endswith("restart app")
     with pytest.raises(HelperError):
         dc.stop("netbox", ["--all"])
     with pytest.raises(HelperError):
-        dc.down("other")
+        dc.stop("other")
 
 
 def test_stats_asks_docker_only_about_running_containers_of_the_stack(env: Any) -> None:

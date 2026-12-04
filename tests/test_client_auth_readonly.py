@@ -27,7 +27,7 @@ def snap(*names: str, server: str = "netbox") -> CatalogSnapshot:
 def pair(tmp_path: Path) -> tuple[AuthService, AuthService, str, str, CatalogSnapshot]:
     db = tmp_path / "auth.sqlite3"
     writer = AuthService(db)
-    writer.create_client("muse", "Muse", "muse")
+    writer.create_client("muse", "Muse")
     token_id, token = writer.issue_token("muse")
     s = snap("read", "write")
     writer.approve_tools(s)
@@ -57,7 +57,7 @@ def test_every_write_is_refused_and_the_file_is_untouched(
     db = tmp_path / "auth.sqlite3"
     before = db.read_bytes()
     writes: list[Any] = [
-        lambda: reader.create_client("x", "X", "x"),
+        lambda: reader.create_client("x", "X"),
         lambda: reader.set_enabled("muse", False),
         lambda: reader.issue_token("muse"),
         lambda: reader.revoke_token(token_id),

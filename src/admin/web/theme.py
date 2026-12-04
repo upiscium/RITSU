@@ -60,6 +60,17 @@ clip-path:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,0 100%)}
 button:hover{background:rgba(255,154,31,.18)}
 button.primary{background:var(--accent);color:#0a0a10}
 button.primary:hover{background:#ffb44d}
+.eff-read{background:var(--ok-bg);color:var(--ok)}
+.eff-write{background:var(--bad-bg);color:var(--bad)}
+.eff-unknown{background:var(--warn-bg);color:var(--warn)}
+.switch{display:inline-flex;align-items:center;gap:8px;padding:3px 12px 3px 4px;clip-path:none;
+border-radius:999px;border:1px solid var(--line);background:#14122a;color:var(--muted)}
+.switch .knob{width:34px;height:18px;border-radius:999px;background:#3a3552;position:relative;flex:none}
+.switch .knob::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;
+border-radius:50%;background:#aaa6c0}
+.switch.on{border-color:var(--ok);color:var(--ok);background:var(--ok-bg)}
+.switch.on .knob{background:#2d5a12}.switch.on .knob::after{left:18px;background:var(--ok)}
+.switch:hover{filter:brightness(1.2)}
 button.danger{color:#ff8da1;border-color:var(--lily);background:rgba(209,18,46,.08)}
 button[disabled]{opacity:.55;cursor:not-allowed}
 table{border-collapse:collapse}
@@ -69,6 +80,13 @@ table[border]{border:0}
 table[border] th,table[border] td{border:0;border-bottom:1px solid var(--line)}
 pre{background:var(--code);border:1px solid var(--line);padding:10px;overflow:auto;white-space:pre-wrap}
 hr{border:0;border-top:1px solid var(--line)}
+.center{min-height:80vh;display:grid;place-items:center}
+.login{width:min(380px,92vw);padding:26px 28px 34px;display:grid;gap:14px}
+.login .brand-title{font:800 1.4rem var(--mincho);letter-spacing:.12em;color:var(--accent);
+text-align:center;text-shadow:0 0 14px rgba(255,106,19,.4)}
+.login label{display:grid;gap:4px;font:700 .95rem var(--mincho);letter-spacing:.04em}
+.login input{width:100%}
+.login button{justify-self:center;min-width:140px}
 .panel{position:relative;background:var(--surface);border:1px solid var(--accent);padding:14px 16px;
 clip-path:polygon(0 0,calc(100% - var(--cut)) 0,100% var(--cut),100% 100%,0 100%);
 box-shadow:inset 0 0 28px rgba(209,18,46,.07)}

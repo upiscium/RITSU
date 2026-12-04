@@ -48,6 +48,7 @@ def _in(addr: Address, nets: tuple[Network, ...]) -> bool:
 
 
 _NAV = (
+    ("home", "/", "Home"),
     ("stacks", "/stacks", "Stacks"),
     ("catalog", "/catalog", "Catalog"),
     ("clients", "/clients", "Clients"),
@@ -270,12 +271,13 @@ class AdminWeb:
             def _login_form(self, ip: str, https: bool) -> None:
                 token = secrets.token_urlsafe(24)
                 body = (
-                    "<h1>ritsu admin</h1><form method=post action=/login>"
+                    "<div class=center><form class='panel login' method=post action=/login>"
+                    "<div class=brand-title>RITSU Console</div>"
                     f"<input type=hidden name=csrf value='{token}'>"
-                    "<label>User <input name=user autocomplete=username></label><br>"
-                    "<label>Password <input type=password name=password "
-                    "autocomplete=current-password></label><br>"
-                    "<button>Sign in</button></form>"
+                    "<label>User<input name=user autocomplete=username autofocus></label>"
+                    "<label>Password<input type=password name=password "
+                    "autocomplete=current-password></label>"
+                    "<button class=primary>Sign in</button></form></div>"
                 )
                 self._send(
                     200,
@@ -342,7 +344,7 @@ class AdminWeb:
 
             def _shown(self) -> frozenset[str]:
                 """Navigation entries for the screens that are actually enabled."""
-                shown = set()
+                shown = {"home"}
                 if app.ui is not None:
                     shown.add("stacks")
                 if app.catalog_ui is not None:
@@ -374,7 +376,7 @@ class AdminWeb:
                     k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()
                 }
                 res = ui.handle(self.command, path, query, form, s.user, s.csrf)
-                active = path.strip("/").split("/")[0]
+                active = path.strip("/").split("/")[0] or "home"
                 embed = query.get("embed") == "1"
                 nav = "" if embed else _header(active, s.csrf, self._shown())
                 body = _page("ritsu admin", res.body, nav) if res.body else b""
@@ -394,7 +396,8 @@ class AdminWeb:
                     f"<h2>Managed stacks</h2><ul>{stacks}</ul>"
                 )
                 self._send(
-                    200, _page("ritsu admin", body, _header("", s.csrf, self._shown()))
+                    200,
+                    _page("ritsu admin", body, _header("home", s.csrf, self._shown())),
                 )
 
         return Handler

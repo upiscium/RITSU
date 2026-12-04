@@ -94,9 +94,6 @@ class HelperClient:
     def restart(self, stack: str, services: list[str] | None = None) -> str:
         return self._call("restart", stack=stack, services=services)  # type: ignore[no-any-return]
 
-    def down(self, stack: str) -> str:
-        return self._call("down", stack=stack)  # type: ignore[no-any-return]
-
     def stats(self, stack: str) -> list[dict[str, Any]]:
         return self._call("stats", stack=stack)  # type: ignore[no-any-return]
 

@@ -226,7 +226,7 @@ def env(tmp_path: Path) -> Iterator[Env]:
     auth = AuthService(tmp_path / "auth.sqlite3")
     tokens: dict[str, str] = {}
     for name in ("muse", "other"):
-        auth.create_client(name, name, name)
+        auth.create_client(name, name)
         tokens[name] = auth.issue_token(name)[1]
     for name, u in ups.items():
         snap = reg.register(Candidate(name, name, name, "mcp", u.url))

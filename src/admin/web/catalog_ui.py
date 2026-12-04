@@ -26,7 +26,15 @@ from .stacks_ui import Response
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _EXPIRY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 _ACTIONS_SERVER = {"preview", "refresh", "approve", "unpublish"}
-_ACTIONS_CLIENT = {"token", "revoke", "enable", "disable", "rule-add", "rule-remove"}
+_ACTIONS_CLIENT = {
+    "token",
+    "revoke",
+    "enable",
+    "disable",
+    "rule-add",
+    "rule-remove",
+    "delete",
+}
 
 
 def _e(value: object) -> str:
@@ -36,6 +44,25 @@ def _e(value: object) -> str:
 def _first_line(text: str, limit: int = 160) -> str:
     line = (text.splitlines() or [""])[0]
     return line[:limit] + ("…" if len(line) > limit else "")
+
+
+def _redirect(where: str) -> Response:
+    """Post/redirect/get: an action returns to the screen it came from (no result page)."""
+    return Response(303, "", {"Location": where})
+
+
+def effect_label(tool: Any) -> tuple[str, str]:
+    """(text, css class) of what the server declares: Read, Write or UNKNOWN (undeclared)."""
+    hint = (
+        tool.annotations.get("readOnlyHint")
+        if isinstance(tool.annotations, dict)
+        else None
+    )
+    if hint is True:
+        return "Read", "read"
+    if hint is False:
+        return "Write", "write"
+    return "UNKNOWN", "unknown"
 
 
 class CatalogUI:
@@ -88,7 +115,7 @@ class CatalogUI:
         if len(rest) == 1 and method == "GET":
             return self._page(
                 f"Server {server}",
-                f"{self._nav()}<p><b>The catalog for this server is missing</b> (it is a cache "
+                f"<p><b>The catalog for this server is missing</b> (it is a cache "
                 "and can be rebuilt). Fetch it again from the registered upstream. Approvals "
                 "and client rules are kept elsewhere and apply again once the catalog is back, "
                 "as long as the tools have not changed.</p>"
@@ -100,13 +127,6 @@ class CatalogUI:
     def _client_exists(self, client_id: str) -> bool:
         return bool(_NAME_RE.fullmatch(client_id)) and any(
             c["client_id"] == client_id for c in self._auth.list_clients()
-        )
-
-    @staticmethod
-    def _nav() -> str:
-        return (
-            "<p><a href='/'>home</a> | <a href='/catalog'>catalog</a> | "
-            "<a href='/clients'>clients</a> | <a href='/status'>status</a></p>"
         )
 
     # ---- entry point ----------------------------------------------------
@@ -210,7 +230,7 @@ class CatalogUI:
             else "<p>none registered</p>"
         )
         body = (
-            f"{self._nav()}<h2>Registration candidates</h2>{cand_table}"
+            f"<h2>Registration candidates</h2>{cand_table}"
             + (f"<h3>Stack errors</h3><ul>{errs}</ul>" if errs else "")
             + f"<h2>Registered servers</h2>{reg_table}"
         )
@@ -225,54 +245,42 @@ class CatalogUI:
                 400, f"<p>not registered: {_e(exc.reason)} {_e(exc.detail)}</p>"
             )
         self._log(user, "server_registered", server=snap.server, stack=stack)
-        return self._page(
-            "Registered",
-            f"<p>{_e(snap.server)} registered with {len(snap.tools)} tools. They are not "
-            f"published until you approve them.</p><p><a href='/catalog/{_e(snap.server)}'>"
-            "review the tools</a></p>",
-        )
+        return _redirect(f"/catalog/{snap.server}")
 
     def _server(self, server: str, snap: CatalogSnapshot, csrf: str) -> Response:
         pending = set(self._auth.pending_tools(snap))
         rows = []
         for t in snap.tools:
-            kind = (
-                "read-only (declared)"
-                if not t.effect.is_write
-                else "WRITE (or undeclared)"
-            )
+            label, css = effect_label(t)
             if t.name in pending:
-                state = "awaiting approval"
-                # The approve form sits outside the table (forms cannot nest: the checkbox
-                # belongs to it through the form attribute).
-                action = (
-                    f"<label><input type=checkbox form=approve name='tool:{_e(t.name)}' "
-                    "value=1> approve</label>"
+                toggle = (
+                    f"<form method=post action='/catalog/{_e(server)}/approve'>{self._csrf(csrf)}"
+                    f"<input type=hidden name='tool:{_e(t.name)}' value=1>"
+                    "<button class=switch title='Click to enable (publish at the current definition)'>"
+                    "<span class=knob></span>Disabled</button></form>"
                 )
             else:
-                state = "published"
-                action = (
-                    f"<form method=post action='/catalog/{_e(server)}/unpublish' style='display:inline'>"
-                    f"{self._csrf(csrf)}<input type=hidden name=tool value='{_e(t.name)}'>"
-                    "<button>Unpublish</button></form>"
+                toggle = (
+                    f"<form method=post action='/catalog/{_e(server)}/unpublish'>{self._csrf(csrf)}"
+                    f"<input type=hidden name=tool value='{_e(t.name)}'>"
+                    "<button class='switch on' title='Click to disable (stop exposing it)'>"
+                    "<span class=knob></span>Enabled</button></form>"
                 )
             rows.append(
-                f"<tr><td>{_e(t.name)}</td><td>{_e(kind)}</td><td>{_e(state)}</td>"
-                f"<td>{_e(t.hash[:8])}</td><td>{_e(_first_line(t.description))}</td>"
-                f"<td>{action}</td></tr>"
+                f"<tr><td>{_e(t.name)}</td>"
+                f"<td><span class='badge eff-{css}'>{_e(label)}</span></td>"
+                f"<td>{_e(_first_line(t.description))}</td><td>{toggle}</td></tr>"
             )
         base = f"/catalog/{_e(server)}"
         body = (
-            f"{self._nav()}<p>fetched {_e(snap.fetched_at)} from the registered upstream; "
+            f"<p>fetched {_e(snap.fetched_at)} from the registered upstream; "
             f"catalog hash {_e(snap.hash[:12])}</p>"
             f"<form method=post action='{base}/preview' style='display:inline'>{self._csrf(csrf)}"
-            "<button>Preview the live upstream answer (saves nothing)</button></form> "
+            "<button>Preview</button></form> "
             f"<form method=post action='{base}/refresh' style='display:inline'>{self._csrf(csrf)}"
-            "<button>Refresh the catalog (new/changed tools stay unpublished)</button></form>"
-            f"<form id=approve method=post action='{base}/approve'>{self._csrf(csrf)}</form>"
-            "<table border=1><tr><th>tool</th><th>effect</th><th>state</th><th>hash</th>"
+            "<button>Refresh</button></form>"
+            "<table border=1><tr><th>tool</th><th>effect</th>"
             f"<th>description</th><th></th></tr>{''.join(rows)}</table>"
-            "<button form=approve>Approve the selected tools</button>"
         )
         return self._page(f"Server {server}", body)
 
@@ -292,18 +300,14 @@ class CatalogUI:
                 if t.name not in old
                 else ("changed" if old[t.name] != t.hash else "unchanged")
             )
-            kind = (
-                "read-only (declared)"
-                if not t.effect.is_write
-                else "WRITE (or undeclared)"
-            )
+            kind = effect_label(t)[0]
             rows.append(
                 f"<tr><td>{_e(t.name)}</td><td>{_e(mark)}</td><td>{_e(kind)}</td>"
                 f"<td>{_e(_first_line(t.description, 400))}</td></tr>"
             )
         gone = [n for n in old if n not in {t.name for t in live.tools}]
         body = (
-            f"{self._nav()}<p><b>Live upstream answer. Nothing was saved and nothing was "
+            f"<p><b>Live upstream answer. Nothing was saved and nothing was "
             "published.</b> Run Refresh to bring these into the catalog, then approve what "
             "you want exposed.</p>"
             f"<p>{_e(self._diff_text(diff))}</p>"
@@ -364,21 +368,13 @@ class CatalogUI:
         except AuthError as exc:
             return Response(400, f"<p>{_e(exc)}</p>")
         self._log(user, "tools_approved", server=server, count=len(done))
-        return self._page(
-            "Approved",
-            f"<p>{len(done)} tool(s) published at their current definition. They reach a "
-            "client only if a rule allows that client.</p>"
-            f"<p><a href='/catalog/{_e(server)}'>back</a></p>",
-        )
+        return _redirect(f"/catalog/{server}")
 
     def _unpublish(self, server: str, form: dict[str, str], user: str) -> Response:
         tool = form.get("tool", "")
         self._auth.unpublish(server, tool)
         self._log(user, "tool_unpublished", server=server, tool=tool)
-        return self._page(
-            "Unpublished",
-            f"<p>{_e(tool)} is no longer exposed.</p><p><a href='/catalog/{_e(server)}'>back</a></p>",
-        )
+        return _redirect(f"/catalog/{server}")
 
     # ---- clients --------------------------------------------------------
     def _clients(
@@ -403,21 +399,22 @@ class CatalogUI:
             "disable": lambda c, f, u: self._set_enabled(c, False, u),
             "rule-add": self._rule_add,
             "rule-remove": self._rule_remove,
+            "delete": self._delete,
         }[action]
         return handler(cid, form, user)
 
     def _clients_home(self, csrf: str) -> Response:
         rows = "".join(
             f"<tr><td><a href='/clients/{_e(c['client_id'])}'>{_e(c['client_id'])}</a></td>"
-            f"<td>{_e(c['display_name'])}</td><td>{_e(c['kind'])}</td>"
+            f"<td>{_e(c['display_name'])}</td>"
             f"<td>{'enabled' if c['enabled'] else 'disabled'}</td></tr>"
             for c in self._auth.list_clients()
         )
         body = (
-            f"{self._nav()}<table border=1><tr><th>id</th><th>name</th><th>kind</th>"
+            f"<table border=1><tr><th>id</th><th>name</th>"
             f"<th>state</th></tr>{rows}</table><h2>New client</h2>"
             f"<form method=post action='/clients/create'>{self._csrf(csrf)}"
-            "id <input name=client_id> name <input name=name> kind <input name=kind> "
+            "id <input name=client_id> name <input name=name> "
             "<button>Create</button></form>"
         )
         return self._page("Clients", body)
@@ -425,15 +422,11 @@ class CatalogUI:
     def _create(self, form: dict[str, str], user: str) -> Response:
         cid = form.get("client_id", "")
         try:
-            self._auth.create_client(
-                cid, form.get("name", "")[:80], form.get("kind", "")[:40]
-            )
+            self._auth.create_client(cid, form.get("name", "")[:80])
         except AuthError as exc:
             return Response(400, f"<p>{_e(exc)}</p>")
         self._log(user, "client_created", client_id=cid)
-        return self._page(
-            "Client created", f"<p><a href='/clients/{_e(cid)}'>{_e(cid)}</a></p>"
-        )
+        return _redirect("/clients")
 
     def _client(self, cid: str, csrf: str) -> Response:
         info = next(c for c in self._auth.list_clients() if c["client_id"] == cid)
@@ -463,10 +456,12 @@ class CatalogUI:
         )
         toggle = "disable" if info["enabled"] else "enable"
         body = (
-            f"{self._nav()}<p>{_e(info['display_name'])} ({_e(info['kind'])}) - "
+            f"<p>{_e(info['display_name'])} - "
             f"{'enabled' if info['enabled'] else 'DISABLED'} "
             f"<form method=post action='{base}/{toggle}' style='display:inline'>{self._csrf(csrf)}"
-            f"<button>{toggle.capitalize()}</button></form></p>"
+            f"<button>{toggle.capitalize()}</button></form> "
+            f"<form method=post action='{base}/delete' style='display:inline'>{self._csrf(csrf)}"
+            "<button class=danger>Delete</button></form></p>"
             f"<h2>Tokens</h2><table border=1><tr><th>id</th><th>created</th><th>expires</th>"
             f"<th>state</th><th></th></tr>{tokens}</table>"
             f"<form method=post action='{base}/token'>{self._csrf(csrf)}"
@@ -505,22 +500,33 @@ class CatalogUI:
             return Response(404, "<p>not found</p>")
         self._auth.revoke_token(token_id)
         self._log(user, "token_revoked", client_id=cid, token_id=token_id)
-        return self._page(
-            "Token revoked",
-            f"<p>{_e(token_id)} no longer works (effective immediately).</p>"
-            f"<p><a href='/clients/{_e(cid)}'>back</a></p>",
-        )
+        return _redirect(f"/clients/{cid}")
 
     def _set_enabled(self, cid: str, enabled: bool, user: str) -> Response:
         self._auth.set_enabled(cid, enabled)
         self._log(
             user, "client_enabled" if enabled else "client_disabled", client_id=cid
         )
-        return self._page(
-            "Updated",
-            f"<p>{_e(cid)} is now {'enabled' if enabled else 'disabled'}.</p>"
-            f"<p><a href='/clients/{_e(cid)}'>back</a></p>",
-        )
+        return _redirect(f"/clients/{cid}")
+
+    def _delete(self, cid: str, form: dict[str, str], user: str) -> Response:
+        if form.get("confirm") != "1":
+            return self._page(
+                f"Delete {cid}?",
+                "<p>This removes the client with all its tokens and rules. Its tokens stop "
+                "working immediately. This cannot be undone.</p>"
+                f"<form method=post action='/clients/{_e(cid)}/delete'>"
+                f"<input type=hidden name=csrf value='{_e(form.get('csrf', ''))}'>"
+                "<input type=hidden name=confirm value=1>"
+                "<button class=danger>Delete the client</button></form>"
+                f"<p><a href='/clients/{_e(cid)}'>cancel</a></p>",
+            )
+        try:
+            self._auth.delete_client(cid)
+        except AuthError as exc:
+            return Response(404, f"<p>{_e(exc)}</p>")
+        self._log(user, "client_deleted", client_id=cid)
+        return _redirect("/clients")
 
     def _rule_add(self, cid: str, form: dict[str, str], user: str) -> Response:
         server, tool, effect = (
@@ -538,7 +544,7 @@ class CatalogUI:
         self._log(
             user, "rule_added", client_id=cid, server=server, tool=tool, effect=effect
         )
-        return self._page("Rule added", f"<p><a href='/clients/{_e(cid)}'>back</a></p>")
+        return _redirect(f"/clients/{cid}")
 
     def _rule_remove(self, cid: str, form: dict[str, str], user: str) -> Response:
         try:
@@ -551,22 +557,18 @@ class CatalogUI:
             )  # a rule of another client is not reachable here
         self._auth.remove_rule(rule_id)
         self._log(user, "rule_removed", client_id=cid, rule_id=rule_id)
-        return self._page(
-            "Rule removed", f"<p><a href='/clients/{_e(cid)}'>back</a></p>"
-        )
+        return _redirect(f"/clients/{cid}")
 
     # ---- gateway status -------------------------------------------------
     def _status(self) -> Response:
         if self._status_file is None:
-            return self._page(
-                "Gateway status", f"{self._nav()}<p>no status file is configured</p>"
-            )
+            return self._page("Gateway status", "<p>no status file is configured</p>")
         now = self._clock()
         st = read_gateway_status(self._status_file, now)
         if st.state == "unavailable":
             return self._page(
                 "Gateway status",
-                f"{self._nav()}<p>unavailable (no readable status from the gateway)</p>",
+                "<p>unavailable (no readable status from the gateway)</p>",
             )
         rows = []
         for name, u in sorted(st.upstreams.items()):
@@ -587,7 +589,7 @@ class CatalogUI:
         )
         return self._page(
             "Gateway status",
-            f"{self._nav()}{banner}<table border=1><tr><th>upstream</th><th>in flight</th>"
+            f"{banner}<table border=1><tr><th>upstream</th><th>in flight</th>"
             f"<th>consecutive failures</th><th>last error</th><th>last ok</th><th>last error at</th></tr>"
             f"{''.join(rows)}</table>",
         )
