@@ -306,3 +306,53 @@ def test_labels() -> None:
     for labels in bad:
         with pytest.raises(LabelError):
             parse_candidate("s", "svc", labels)
+
+
+# AC-ID-01 / AC-ID-05: the identity declaration is parsed, stored and follows a re-fetch
+def test_identity_label_is_parsed_and_only_header_is_accepted() -> None:
+    ok = {
+        "ritsu.mcp.enable": "true",
+        "ritsu.mcp.name": "kasane",
+        "ritsu.mcp.endpoint": "mcp",
+        "ritsu.mcp.upstream": "http://kasane:8000/mcp",
+    }
+    plain = parse_candidate("s", "svc", ok)
+    assert plain is not None and plain.identity is None  # no label: nothing is sent
+    declared = parse_candidate("s", "svc", {**ok, "ritsu.mcp.identity": "header"})
+    assert declared is not None and declared.identity == "header"
+    for value in ("", "body", "Header", "true"):
+        with pytest.raises(LabelError):
+            parse_candidate("s", "svc", {**ok, "ritsu.mcp.identity": value})
+
+
+def test_identity_declaration_is_stored_and_a_change_shows_up_on_refresh(
+    mock: tuple[Mock, str], tmp_path: Path
+) -> None:
+    _state, url = mock
+    current: dict[str, str | None] = {"identity": None}
+
+    def resolver(stack: str, service: str) -> Candidate:
+        return Candidate(
+            "stack1", "svc", "netbox", "mcp", url, None, current["identity"]
+        )
+
+    reg = Registry(
+        tmp_path, resolver, McpFetcher(timeout=3), now=lambda: "2026-11-30T00:00:00Z"
+    )
+    first = reg.register(resolver("stack1", "svc"))
+    assert first.identity is None and "identity" not in first.to_dict()
+    current["identity"] = "header"  # the label was added to the compose file
+    diff = reg.refresh("netbox")
+    assert diff is not None and diff.identity_changed and not diff.empty
+    stored = reg.get("netbox")
+    assert stored is not None and stored.identity == "header"
+    assert (
+        stored.hash == first.hash
+    )  # a declaration, not server content: the hash is stable
+    again = reg.refresh("netbox")
+    assert again is not None and again.empty
+    current["identity"] = None  # and removed again
+    removed = reg.refresh("netbox")
+    assert removed is not None and removed.identity_changed
+    final = reg.get("netbox")
+    assert final is not None and final.identity is None

@@ -92,7 +92,12 @@ class Registry:
         except FetchError as exc:
             raise RegistrationError(exc.code, exc.detail) from exc
         snap = build_snapshot(
-            name, candidate.upstream, self._now(), raw, candidate.endpoint or None
+            name,
+            candidate.upstream,
+            self._now(),
+            raw,
+            candidate.endpoint or None,
+            candidate.identity,
         )
         regs[name] = {"stack": candidate.stack, "service": candidate.service}
         cat = self._load_catalog()
@@ -144,7 +149,12 @@ class Registry:
         except FetchError as exc:
             raise RegistrationError(exc.code, exc.detail) from exc
         new = build_snapshot(
-            name, candidate.upstream, self._now(), raw, candidate.endpoint or None
+            name,
+            candidate.upstream,
+            self._now(),
+            raw,
+            candidate.endpoint or None,
+            candidate.identity,
         )
         old = self.get(name)
         cat = self._load_catalog()
@@ -166,7 +176,12 @@ class Registry:
         except FetchError as exc:
             raise RegistrationError(exc.code, exc.detail) from exc
         live = build_snapshot(
-            name, candidate.upstream, self._now(), raw, candidate.endpoint or None
+            name,
+            candidate.upstream,
+            self._now(),
+            raw,
+            candidate.endpoint or None,
+            candidate.identity,
         )
         old = self.get(name)
         return live, (diff_snapshots(old, live) if old else None)

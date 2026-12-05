@@ -274,7 +274,13 @@ class CatalogUI:
         base = f"/catalog/{_e(server)}"
         body = (
             f"<p>fetched {_e(snap.fetched_at)} from the registered upstream; "
-            f"catalog hash {_e(snap.hash[:12])}</p>"
+            f"catalog hash {_e(snap.hash[:12])}"
+            + (
+                "; sends the client id to this upstream (X-Ritsu-Client)"
+                if snap.identity == "header"
+                else ""
+            )
+            + "</p>"
             f"<form method=post action='{base}/preview' style='display:inline'>{self._csrf(csrf)}"
             "<button>Preview</button></form> "
             f"<form method=post action='{base}/refresh' style='display:inline'>{self._csrf(csrf)}"
@@ -333,6 +339,8 @@ class CatalogUI:
             parts.append(
                 "changed: " + ", ".join(f"{n} ({'/'.join(f)})" for n, f in diff.changed)
             )
+        if diff.identity_changed:
+            parts.append("identity header declaration changed")
         if diff.other_changed:
             parts.append("server info/capabilities changed")
         return "; ".join(parts)

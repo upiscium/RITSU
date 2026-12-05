@@ -126,6 +126,8 @@ class CatalogSnapshot:
     # Declared public endpoint (from the compose label) at fetch time. A declaration,
     # not something the server reported, so it is excluded from the content hash.
     endpoint: str | None = None
+    # Declared identity mode (compose label ritsu.mcp.identity). Also a declaration, not hashed.
+    identity: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -142,6 +144,8 @@ class CatalogSnapshot:
         }
         if self.endpoint is not None:
             d["endpoint"] = self.endpoint
+        if self.identity is not None:
+            d["identity"] = self.identity
         return d
 
     @staticmethod
@@ -171,6 +175,7 @@ class CatalogSnapshot:
             tuple(d["prompts"]),
             d["hash"],
             d.get("endpoint"),
+            d.get("identity"),
         )
 
 
@@ -180,6 +185,7 @@ def build_snapshot(
     fetched_at: str,
     raw: RawCatalog,
     endpoint: str | None = None,
+    identity: str | None = None,
 ) -> CatalogSnapshot:
     tools = tuple(sorted((_tool(t) for t in raw.tools), key=lambda t: t.name))
     resources = tuple(
@@ -209,6 +215,7 @@ def build_snapshot(
         prompts,
         digest,
         endpoint,
+        identity,
     )
 
 
@@ -218,10 +225,17 @@ class CatalogDiff:
     removed: tuple[str, ...]
     changed: tuple[tuple[str, tuple[str, ...]], ...]  # (tool, changed fields)
     other_changed: bool  # server info / capabilities / resources / prompts
+    identity_changed: bool = False  # the identity declaration (label) changed
 
     @property
     def empty(self) -> bool:
-        return not (self.added or self.removed or self.changed or self.other_changed)
+        return not (
+            self.added
+            or self.removed
+            or self.changed
+            or self.other_changed
+            or self.identity_changed
+        )
 
 
 def diff_snapshots(old: CatalogSnapshot, new: CatalogSnapshot) -> CatalogDiff:
@@ -245,4 +259,6 @@ def diff_snapshots(old: CatalogSnapshot, new: CatalogSnapshot) -> CatalogDiff:
     added = tuple(sorted(n.keys() - o.keys()))
     removed = tuple(sorted(o.keys() - n.keys()))
     other = old.hash != new.hash and not (added or removed or changed)
-    return CatalogDiff(added, removed, tuple(changed), other)
+    return CatalogDiff(
+        added, removed, tuple(changed), other, old.identity != new.identity
+    )

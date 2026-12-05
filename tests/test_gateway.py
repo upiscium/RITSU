@@ -44,6 +44,7 @@ class Upstream:
         ]
         self.calls: list[str] = []
         self.auth_headers: list[str | None] = []
+        self.seen: list[dict[str, str]] = []  # every request's headers, lower-cased
         self.sse_with_server_request = False
         self.delay = 0.0
         self.redirect = False
@@ -66,6 +67,7 @@ def start_upstream(u: Upstream) -> None:
         def do_POST(self) -> None:
             u.hits += 1
             u.auth_headers.append(self.headers.get("Authorization"))
+            u.seen.append({k.lower(): v for k, v in self.headers.items()})
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if u.redirect:
                 self.send_response(307)
@@ -767,3 +769,150 @@ access_log_dir = "{tmp_path / "log"}"
 def _write(path: Path, text: str) -> Path:
     path.write_text(text)
     return path
+
+
+# ---- #50: the gateway tells an opted-in upstream who is calling ----------------------------------
+
+
+def declare_identity(env: Env, server: str, value: str | None = "header") -> None:
+    """What a re-fetch does when the compose label is added or removed."""
+    path = env.state / "catalog.json"
+    cat = json.loads(path.read_text())
+    if value is None:
+        cat[server].pop("identity", None)
+    else:
+        cat[server]["identity"] = value
+    path.write_text(json.dumps(cat))
+
+
+def call_tool(env: Env, server: str, token: str = "muse", **kw: Any) -> None:
+    path = f"/{server}/mcp"
+    sid = env.session(path, token=token)
+    out = env.rpc(
+        path,
+        "tools/call",
+        {"name": "read", "arguments": {}},
+        sid=sid,
+        token=token,
+        **kw,
+    )
+    assert out["result"]["content"][0]["text"] == "done"
+
+
+def x_ritsu(u: Upstream, since: int = 0) -> list[dict[str, str]]:
+    return [
+        {k: v for k, v in h.items() if k.startswith("x-ritsu")} for h in u.seen[since:]
+    ]
+
+
+def mark(env: Env) -> dict[str, int]:
+    """How many requests each upstream has seen so far (the registry fetched them before)."""
+    return {name: len(u.seen) for name, u in env.ups.items()}
+
+
+# AC-ID-01
+def test_a_declared_upstream_receives_the_client_id_and_an_undeclared_one_nothing(
+    env: Env,
+) -> None:
+    declare_identity(env, "netbox")
+    base = mark(env)
+    call_tool(env, "netbox")
+    call_tool(env, "obsidian")
+    seen = x_ritsu(env.ups["netbox"], base["netbox"])
+    assert seen and all(
+        h == {"x-ritsu-client": "muse"} for h in seen
+    )  # initialize included
+    other = x_ritsu(env.ups["obsidian"], base["obsidian"])
+    assert other and all(h == {} for h in other)  # never leaked to the others
+
+
+# AC-ID-02
+def test_headers_the_client_sends_under_x_ritsu_are_never_forwarded(env: Env) -> None:
+    forged = {
+        "X-Ritsu-Client": "admin",
+        "X-Ritsu-Anything": "1",
+        "x-ritsu-client": "root",
+    }
+    base = mark(env)
+    # undeclared upstream: not forwarded at all
+    call_tool(env, "obsidian", headers=forged)
+    other = x_ritsu(env.ups["obsidian"], base["obsidian"])
+    assert other and all(h == {} for h in other)
+    # declared upstream: only the value the gateway derived from the token
+    declare_identity(env, "netbox")
+    call_tool(env, "netbox", headers=forged)
+    seen = x_ritsu(env.ups["netbox"], base["netbox"])
+    assert seen and all(h == {"x-ritsu-client": "muse"} for h in seen)
+
+
+# AC-ID-03
+def test_two_clients_are_told_apart_by_the_upstream(env: Env) -> None:
+    env.auth.add_rule("other", "netbox", "*", "allow")
+    declare_identity(env, "netbox")
+    base = mark(env)
+    call_tool(env, "netbox", token="muse")
+    call_tool(env, "netbox", token="other")
+    assert {
+        h["x-ritsu-client"] for h in x_ritsu(env.ups["netbox"], base["netbox"])
+    } == {
+        "muse",
+        "other",
+    }
+
+
+# AC-ID-04
+def test_no_token_or_token_id_is_sent_to_the_upstream(env: Env) -> None:
+    declare_identity(env, "netbox")
+    base = mark(env)
+    call_tool(env, "netbox")
+    actor = env.auth.authenticate(env.tokens["muse"])
+    assert actor is not None
+    secret = env.tokens["muse"].split("_")[2]
+    assert len(env.ups["netbox"].seen) > base["netbox"]
+    for h in env.ups["netbox"].seen[base["netbox"] :]:
+        for value in h.values():
+            assert secret not in value and actor.token_id not in value
+        assert "authorization" not in h
+
+
+def test_a_malformed_client_id_is_refused_instead_of_being_sent(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import re
+
+    import src.gateway.server as gateway_server
+
+    declare_identity(env, "netbox")
+    monkeypatch.setattr(gateway_server, "_IDENTITY_RE", re.compile(r"^never$"))
+    path = "/netbox/mcp"
+    before = env.ups["netbox"].hits
+    status, _, body = env.call(
+        path, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    )
+    assert (
+        status == 403 and json.loads(body)["error"]["message"] == "identity not allowed"
+    )
+    assert env.ups["netbox"].hits == before  # nothing reached the upstream
+    recs = env.wait_records(
+        lambda r: any(x["outcome"] == "identity_rejected" for x in r)
+    )
+    assert any(x["outcome"] == "identity_rejected" for x in recs)
+
+
+def test_the_access_log_says_whether_the_identity_was_sent(env: Env) -> None:
+    declare_identity(env, "netbox")
+    call_tool(env, "netbox")
+    call_tool(env, "obsidian")
+    recs = env.wait_records(
+        lambda r: any(
+            x.get("server") == "obsidian" and x["phase"] == "final" for x in r
+        )
+    )
+    by_server = {
+        s: {x["identity"] for x in recs if x.get("server") == s and "identity" in x}
+        for s in ("netbox", "obsidian")
+    }
+    assert by_server == {"netbox": {True}, "obsidian": {False}}
+    assert "muse" not in json.dumps(
+        [x.get("identity") for x in recs]
+    )  # only a flag, no value

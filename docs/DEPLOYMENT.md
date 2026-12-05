@@ -101,6 +101,13 @@ LAN の端末は LAN の前段（NPM）を、tailnet の端末は tailnet の共
 管理者の端末のアドレスだけにする（前段の 443 は他のクライアントにも届くため）。前段から管理Webのポートへの接続も、
 tailnet のルールに入れる。
 
+## 上流にクライアントを伝える（`ritsu.mcp.identity`）
+
+上流が「誰の呼び出しか」を知る必要があるときは、そのスタックの compose に `ritsu.mcp.identity: "header"` を加え、管理画面で
+Refresh する（カタログに宣言が入る）。以後、ゲートウェイは `X-Ritsu-Client: <client_id>` を付ける。上流側は、このヘッダを採用する設定を
+有効にし、**ゲートウェイのホスト以外から到達できない**ようにしておく（`docs/SECURITY.md`）。付与したかどうかは、アクセスログの `identity`
+で分かる。
+
 ## 運用の注意
 
 - **稼働中に `systemctl restart nftables` を実行しない。** 停止時に `nft flush ruleset` が走り、Docker が作った NAT と転送のルールも消える
