@@ -50,7 +50,9 @@ VMの作成・ACL変更・デプロイは、別途Human承認を取ってから�
    `gateway.toml` が `root:ritsu-gw`、`admin-web.toml` と `external_servers.toml` が `root:ritsu-admin`、
    `helper.toml` が `root:ritsu-helper`（いずれも 0640）。**秘密値は設定に書かない。**
 4. **管理者パスワード**（コマンドラインに載せない）
+   `src` はカレントディレクトリから探されるので、**先に `cd /opt/ritsu/current`** する。
    ```sh
+   cd /opt/ritsu/current
    read -rs RITSU_PW && printf '%s\n' "$RITSU_PW" | sudo -u ritsu-admin \
      /opt/ritsu/current/.venv/bin/python -m src.admin.web --config /etc/ritsu/admin-web.toml set-password admin; unset RITSU_PW
    ```
@@ -89,6 +91,22 @@ JavaScript は使わない（サーバー描画のみ）。スタック一覧は
 バージョン（ロールバック）。`down` は確認の画面を挟み、コンテナとネットワークだけを消す（ボリュームとイメージは残す）。
 操作はスタックごとの排他ロックを取り、監査ログに記録する。ログ欄は同一オリジンの `iframe` で、この1画面だけ `frame-src 'self'` を許す
 （ほかの画面は枠内表示を拒否する）。`.env` の秘密値は、ログを含めて、表示しない。
+
+## 本番ホストの構成（LAN と VPN の2つの前段）
+
+本番は専用VM。ゲートウェイの 8080 は、**2つの前段のアドレスだけ**が受ける（nft の `fronts` セット）:
+LAN の端末は LAN の前段（NPM）を、tailnet の端末は tailnet の共通の前段（NPM）を通る。公開名は、それぞれの側の
+名前（同じ名前を使うなら分割DNS）。`gateway.toml` の `trusted_proxies` と `allowed_hosts` には、2つの前段のアドレスと
+公開名を入れる。管理Webは tailnet 直接と、tailnet の前段経由のみ（LAN からは入れない）で、`allowed_cidrs` は
+管理者の端末のアドレスだけにする（前段の 443 は他のクライアントにも届くため）。前段から管理Webのポートへの接続も、
+tailnet のルールに入れる。
+
+## 運用の注意
+
+- **稼働中に `systemctl restart nftables` を実行しない。** 停止時に `nft flush ruleset` が走り、Docker が作った NAT と転送のルールも消える
+  （コンテナの中から名前解決も外向き通信もできなくなり、ビルドが失敗する）。ルールの更新は `nft -f /etc/nftables.conf`
+  または `systemctl reload nftables`。誤って消えたら `systemctl restart docker` で戻る。
+- 新しいVM・LXC を作ったら、PVE のバックアップジョブの対象に加える（自動では入らない）。
 
 ## バックアップ
 
