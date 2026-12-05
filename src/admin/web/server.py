@@ -22,6 +22,7 @@ from src.admin.audit import AuditError
 from src.diag import log_internal_error
 from src.netutil import effective_client
 
+from .assets import STACKS_JS
 from .auth import CredentialStore, SessionStore, Throttle
 from .catalog_ui import CatalogUI
 from .config import Address, Network, WebConfig
@@ -48,7 +49,6 @@ def _in(addr: Address, nets: tuple[Network, ...]) -> bool:
 
 
 _NAV = (
-    ("home", "/", "Home"),
     ("stacks", "/stacks", "Stacks"),
     ("catalog", "/catalog", "Catalog"),
     ("clients", "/clients", "Clients"),
@@ -128,7 +128,7 @@ class AdminWeb:
             ) -> None:
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(body)))
-                if body:
+                if body and "Content-Type" not in (headers or {}):
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                 for k, v in {**SECURITY_HEADERS, **(headers or {})}.items():
                     self.send_header(k, v)
@@ -259,6 +259,8 @@ class AdminWeb:
                     return self._logout(ip, https)
                 if path == "/" and self.command == "GET":
                     return self._index(ip)
+                if path == "/assets/stacks.js" and self.command == "GET":
+                    return self._asset(ip)
                 if path == "/stacks" or path.startswith("/stacks/"):
                     return self._stacks_ui(path, ip)
                 if path in ("/catalog", "/clients", "/status") or path.startswith(
@@ -344,7 +346,7 @@ class AdminWeb:
 
             def _shown(self) -> frozenset[str]:
                 """Navigation entries for the screens that are actually enabled."""
-                shown = {"home"}
+                shown: set[str] = set()
                 if app.ui is not None:
                     shown.add("stacks")
                 if app.catalog_ui is not None:
@@ -376,28 +378,41 @@ class AdminWeb:
                     k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()
                 }
                 res = ui.handle(self.command, path, query, form, s.user, s.csrf)
-                active = path.strip("/").split("/")[0] or "home"
+                active = path.strip("/").split("/")[0]
                 embed = query.get("embed") == "1"
                 nav = "" if embed else _header(active, s.csrf, self._shown())
+                if "Content-Type" in res.headers:  # data (JSON), not a page
+                    return self._send(res.status, res.body.encode(), res.headers)
                 body = _page("ritsu admin", res.body, nav) if res.body else b""
                 self._send(res.status, body, res.headers)
 
+            def _asset(self, ip: str) -> None:
+                if self._session(ip) is None:
+                    return self._redirect("/login")
+                self._send(
+                    200,
+                    STACKS_JS.encode(),
+                    {"Content-Type": "text/javascript; charset=utf-8"},
+                )
+
             def _index(self, ip: str) -> None:
+                """There is no home screen: go to the first screen that is enabled."""
                 found = self._session(ip)
                 if found is None:
                     return self._redirect("/login")
                 _, s = found
-                stacks = "".join(
-                    f"<li><a href='/stacks/{html.escape(n)}'>{html.escape(n)}</a></li>"
-                    for n in app.stacks()
-                )
+                if app.ui is not None:
+                    return self._redirect("/stacks")
+                if app.catalog_ui is not None:
+                    return self._redirect("/catalog")
+                stacks = "".join(f"<li>{html.escape(n)}</li>" for n in app.stacks())
                 body = (
                     f"<h1>ritsu admin</h1><p class=muted>signed in as {html.escape(s.user)}</p>"
-                    f"<h2>Managed stacks</h2><ul>{stacks}</ul>"
+                    f"<ul>{stacks}</ul>"
+                    "<form method=post action=/logout>"
+                    f"<input type=hidden name=csrf value='{html.escape(s.csrf)}'>"
+                    "<button>Sign out</button></form>"
                 )
-                self._send(
-                    200,
-                    _page("ritsu admin", body, _header("home", s.csrf, self._shown())),
-                )
+                self._send(200, _page("ritsu admin", body))
 
         return Handler

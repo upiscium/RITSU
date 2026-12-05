@@ -7,7 +7,6 @@ import json
 import re
 import secrets
 import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -290,8 +289,9 @@ def test_listing_and_unmanaged_or_odd_stack_names(env: Env) -> None:
     status, body, _ = c.req("GET", "/stacks")
     assert status == 200 and "/stacks/netbox" in body and "/stacks/obsidian" in body
     assert "unmanaged" not in body
-    _, home, _ = c.req("GET", "/")
-    assert "/stacks/netbox" in home
+    assert (
+        c.req("GET", "/")[0] == 303
+    )  # there is no home screen: "/" leads to the stacks
     for path in (
         "/stacks/unmanaged",
         "/stacks/..%2fetc",
@@ -562,29 +562,64 @@ def test_wiring_builds_the_ui_only_when_configured(tmp_path: Path) -> None:
 # ---- cards, split view, lifecycle ------------------------------------------------------------
 
 
-def test_list_shows_cards_with_status_cpu_and_ram_linking_to_the_detail(
+def test_the_list_opens_at_once_with_grey_tiles_and_asks_docker_for_nothing(
     env: Env,
 ) -> None:
     c = env.client()
     status, body, headers = c.req("GET", "/stacks")
-    assert status == 200 and "class=card" in body
+    assert status == 200 and body.count("<a class=card ") == 2
     assert "href='/stacks/netbox'" in body and "href='/stacks/obsidian'" in body
-    assert "running" in body
-    assert "<span>CPU</span><span>2.0%</span>" in body  # 1.25 + 0.75
+    assert body.count("<a class=card data-state=loading") == 2 and "s-loading" in body
+    assert "<script src='/assets/stacks.js'></script>" in body  # fills the tiles in
+    assert "2 stacks" in body
+    assert not env.ops.calls  # nothing was asked of docker to render the page
+    assert "script-src 'self'" in headers["content-security-policy"]
+    assert "connect-src 'self'" in headers["content-security-policy"]
     assert (
-        "<span>RAM</span><span>100.0 MiB (9.8%)</span>" in body
-    )  # 40 + 60 MiB, 3.91 + 5.86 %
-    assert "role=progressbar" in body and "2 stacks" in body and "2 running" in body
-    assert headers.get("refresh")  # keeps itself current without scripts
+        "'unsafe-inline'"
+        not in headers["content-security-policy"].split("style-src")[0]
+    )
+    assert "refresh" not in headers  # no page reloads: the script updates the tiles
 
 
-def test_a_stopped_stack_shows_stopped_without_asking_for_stats(env: Env) -> None:
+def test_a_tile_gets_its_status_cpu_and_ram_from_its_own_endpoint(env: Env) -> None:
+    c = env.client()
+    status, body, headers = c.req("GET", "/stacks/netbox/card")
+    assert status == 200 and headers["content-type"].startswith("application/json")
+    card = json.loads(body)
+    assert card["label"] == "running" and card["css"] == "running"
+    assert card["cpu"] == {"text": "2.0%", "pct": 2.0}  # 1.25 + 0.75
+    assert card["ram"]["text"] == "100.0 MiB (9.8%)"  # 40 + 60 MiB, 3.91 + 5.86 %
+    assert abs(card["ram"]["pct"] - 9.77) < 0.01
+    assert c.req("GET", "/stacks/unmanaged/card")[0] == 404
+
+
+def test_a_stopped_stack_has_no_usage_and_no_stats_call(env: Env) -> None:
     env.ops.ps = lambda stack: []  # type: ignore[method-assign]
     c = env.client()
-    _, body, _ = c.req("GET", "/stacks")
-    assert "stopped" in body and "<span>CPU</span><span>-</span>" in body
-    assert "<span>RAM</span><span>-</span>" in body and "2 stopped" in body
+    card = json.loads(c.req("GET", "/stacks/netbox/card")[1])
+    assert card["label"] == "stopped" and card["cpu"] is None and card["ram"] is None
     assert "stats" not in env.ops.calls
+
+
+def test_an_unreachable_docker_marks_only_that_tile(env: Env) -> None:
+    def broken(stack: str) -> list[dict[str, Any]]:
+        raise ComposeError("helper unavailable")
+
+    env.ops.ps = broken  # type: ignore[method-assign]
+    card = json.loads(env.client().req("GET", "/stacks/netbox/card")[1])
+    assert card["css"] == "unavailable" and card["cpu"] is None
+
+
+def test_the_script_is_served_to_signed_in_users_only_and_never_inline(
+    env: Env,
+) -> None:
+    anon = Client(env.port)
+    assert anon.req("GET", "/assets/stacks.js")[0] == 303
+    status, js, headers = env.client().req("GET", "/assets/stacks.js")
+    assert status == 200 and headers["content-type"].startswith("text/javascript")
+    assert "textContent" in js and "innerHTML" not in js  # nothing is written as HTML
+    assert "eval(" not in js and "document.write" not in js
 
 
 def test_detail_layout_status_buttons_editor_logs_and_versions_in_order(
@@ -693,40 +728,35 @@ def test_every_screen_uses_the_dark_theme(env: Env) -> None:
     assert "color-scheme:dark" in logs  # the embedded pane too
 
 
-def test_the_card_list_does_not_wait_for_docker_after_the_first_view(env: Env) -> None:
+def test_a_card_is_reused_for_a_few_seconds(env: Env) -> None:
     c = env.client()
-    c.req("GET", "/stacks")
+    c.req("GET", "/stacks/netbox/card")
     first = env.ops.calls.count("stats")
-    assert first == 2  # both stacks, computed once (in parallel)
-    c.req("GET", "/stacks")
-    c.req("GET", "/stacks")
+    assert first == 1
+    c.req("GET", "/stacks/netbox/card")
+    c.req("GET", "/stacks/netbox/card")
     assert env.ops.calls.count("stats") == first  # served from the cache within the TTL
-    # once stale it still answers at once with what it knows, and refreshes behind the response
-    env.clock.t += 60
-    status, body, _ = c.req("GET", "/stacks")
-    assert status == 200 and "<span>CPU</span><span>2.0%</span>" in body
-    for _ in range(100):
-        if env.ops.calls.count("stats") > first:
-            break
-        time.sleep(0.05)
-    assert env.ops.calls.count("stats") > first
+    env.clock.t += 60  # expired: asked again
+    c.req("GET", "/stacks/netbox/card")
+    assert env.ops.calls.count("stats") == first + 1
 
 
 def test_an_operation_drops_the_cached_card_of_that_stack(env: Env) -> None:
     c = env.client()
-    c.req("GET", "/stacks")
+    c.req("GET", "/stacks/netbox/card")
+    c.req("GET", "/stacks/obsidian/card")
     before = env.ops.calls.count("stats")
     c.req("POST", "/stacks/netbox/action", form_for(c, op="restart"))
-    c.req("GET", "/stacks")
+    c.req("GET", "/stacks/netbox/card")
+    c.req("GET", "/stacks/obsidian/card")
     assert env.ops.calls.count("stats") == before + 1  # only netbox is looked at again
 
 
-def test_the_header_has_home_and_the_stack_tab_but_no_disabled_screens(
-    env: Env,
-) -> None:
+def test_there_is_no_home_screen_and_stacks_is_the_default(env: Env) -> None:
     c = env.client()
     _, page, _ = c.req("GET", "/stacks")
-    assert ">Home</a>" in page and "aria-current=page>Stacks" in page
+    assert ">Home</a>" not in page and "aria-current=page>Stacks" in page
     assert ">Catalog</a>" not in page  # this setup has no catalog screens
-    _, home, _ = c.req("GET", "/")
-    assert "aria-current=page>Home" in home and "Sign out" in home
+    assert "Sign out" in page
+    assert c.req("GET", "/")[0] == 303  # "/" leads to the stacks
+    assert Client(env.port).req("GET", "/")[0] == 303  # signed out: to the login
