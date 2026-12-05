@@ -16,7 +16,6 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients (
   client_id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
-  kind TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS tokens (
@@ -74,6 +73,10 @@ class Store:
             os.chmod(path, mode)
         with self.connect() as db:
             db.executescript(SCHEMA)
+            # The former "kind" column is gone (it was never used for a decision).
+            cols = {r["name"] for r in db.execute("PRAGMA table_info(clients)")}
+            if "kind" in cols:
+                db.execute("ALTER TABLE clients DROP COLUMN kind")
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:

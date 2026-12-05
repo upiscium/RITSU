@@ -50,7 +50,7 @@ def env(tmp_path: Path) -> tuple[AuthService, Clock, list[dict[str, Any]]]:
     clock = Clock()
     events: list[dict[str, Any]] = []
     svc = AuthService(tmp_path / "auth.sqlite3", now=clock, oplog=events.append)
-    svc.create_client("muse", "Muse", "muse")
+    svc.create_client("muse", "Muse")
     return svc, clock, events
 
 
@@ -117,7 +117,7 @@ def test_no_plaintext_in_storage_or_logs(env: Any, tmp_path: Path) -> None:
 # AC-CL-04 + layered decision table
 def test_decision_table(env: Any) -> None:
     svc, _, _ = env
-    svc.create_client("other", "Other", "opencode")
+    svc.create_client("other", "Other")
     s = snap(("read", "r"), ("write", "w"))
     actor = Actor("muse", "t")
     # nothing published -> unpublished, regardless of rules
@@ -191,15 +191,48 @@ def test_oplog_has_ids_only(env: Any) -> None:
 
 def test_cli_issue_prints_token_once(tmp_path: Path, capsys: Any) -> None:
     db = str(tmp_path / "cli.sqlite3")
-    assert (
-        cli_main(
-            ["--db", db, "client-add", "suzka", "--name", "SUZKA", "--kind", "suzka"]
-        )
-        == 0
-    )
+    assert cli_main(["--db", db, "client-add", "suzka", "--name", "SUZKA"]) == 0
     assert cli_main(["--db", db, "token-issue", "suzka"]) == 0
     out = capsys.readouterr()
     token = out.out.strip()
     assert parse_token(token) is not None
     assert token not in out.err
     assert cli_main(["--db", db, "token-issue", "nobody"]) == 1
+
+
+def test_deleting_a_client_removes_its_tokens_and_rules(
+    env: tuple[AuthService, Clock, list[dict[str, Any]]],
+) -> None:
+    svc, _, events = env
+    _, token = svc.issue_token("muse")
+    assert svc.authenticate(token) is not None
+    svc.add_rule("muse", "netbox", "*", "allow")
+    svc.create_client("other", "Other")
+    svc.add_rule("other", "netbox", "*", "deny")
+    svc.delete_client("muse")
+    assert [c["client_id"] for c in svc.list_clients()] == ["other"]
+    assert svc.authenticate(token) is None
+    assert [r.client_id for r in svc.rules()] == ["other"]  # nobody else is touched
+    assert any(e["event"] == "client_deleted" for e in events)
+    with pytest.raises(AuthError):
+        svc.delete_client("muse")
+
+
+def test_a_database_with_the_old_kind_column_is_migrated(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = tmp_path / "old.sqlite3"
+    con = sqlite3.connect(db)
+    con.executescript(
+        "CREATE TABLE clients (client_id TEXT PRIMARY KEY, display_name TEXT NOT NULL,"
+        " kind TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1);"
+        "INSERT INTO clients VALUES ('muse', 'Muse', 'muse', 1);"
+    )
+    con.commit()
+    con.close()
+    svc = AuthService(db)  # opening for writing migrates
+    assert svc.list_clients() == [
+        {"client_id": "muse", "display_name": "Muse", "enabled": 1}
+    ]
+    svc.create_client("new", "New")  # the old NOT NULL column no longer blocks inserts
+    assert {c["client_id"] for c in svc.list_clients()} == {"muse", "new"}

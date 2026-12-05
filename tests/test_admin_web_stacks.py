@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -352,7 +353,7 @@ def test_propose_shows_names_only_and_apply_persists_with_a_single_use_proposal(
     status, applied, _ = c.req(
         "POST", "/stacks/netbox/apply", form_for(c, proposal=pid.group(1))
     )
-    assert status == 200 and "Applied" in applied
+    assert status == 303 and applied == ""
     on_disk = env.read("netbox", ".env")
     assert (
         f"API_TOKEN={NEW_SECRET}" in on_disk
@@ -470,7 +471,8 @@ def test_rollback_restores_a_version(env: Env) -> None:
     status, body, _ = c.req(
         "POST", "/stacks/netbox/rollback", form_for(c, version=version.group(1))
     )
-    assert status == 200 and "Rolled back" in body
+    assert status == 303  # back to the stack, no result page
+    assert "Rolled back: done" in c.req("GET", "/stacks/netbox?done=rolled-back")[1]
     assert env.read("netbox", ".env") == original
     assert (
         c.req("POST", "/stacks/netbox/rollback", form_for(c, version="no-such"))[0]
@@ -594,15 +596,19 @@ def test_detail_layout_status_buttons_editor_logs_and_versions_in_order(
     order = [
         body.index("class='badge s-running'"),  # status, left of the buttons
         body.index("name=op value='up'"),
-        body.index("name=op value='restart'"),
         body.index("name=op value='stop'"),
-        body.index("name=op value='down'"),
+        body.index("name=op value='restart'"),
         body.index("name=compose_text"),  # editor below the buttons
         body.index("<iframe class=logs"),  # logs on the other side
         body.index("<h3>Versions</h3>"),  # versions under the logs
     ]
     assert order == sorted(order)
     assert "compose.yml" in body and ".env" in body  # both editable
+    assert "name=op value='down'" not in body  # Start / Stop / Restart / Update only
+    for text in (">Start<", ">Stop<", ">Restart<", ">Update<"):
+        assert text in body
+    for gone in (">Up<", ">Down<"):
+        assert gone not in body
     assert "frame-src 'self'" in headers["content-security-policy"]
     assert "frame-ancestors 'none'" in headers["content-security-policy"]
 
@@ -636,22 +642,14 @@ def test_lifecycle_buttons_run_the_operation_audit_it_and_return_to_the_detail(
     assert event["event"] == "stack_action" and event["result"] == f"{op}:ok"
     assert event["stack"] == "netbox" and event["actor"] == "admin"
     _, body, _ = c.req("GET", f"/stacks/netbox?done={op}")
-    assert f"{op}: done" in body
+    label = {"up": "Start", "stop": "Stop", "restart": "Restart"}[op]
+    assert f"{label}: done" in body
 
 
-def test_down_needs_a_confirmation_step(env: Env) -> None:
+def test_down_is_gone(env: Env) -> None:
     c = env.client()
-    status, body, _ = c.req("POST", "/stacks/netbox/action", form_for(c, op="down"))
-    assert status == 200 and "Remove containers" in body
-    assert "lifecycle:down" not in env.ops.calls  # nothing ran yet
-    token = re.search(r"name=csrf value='([^']+)'", body)
-    assert token
-    status, _, _ = c.req(
-        "POST",
-        "/stacks/netbox/action",
-        {"csrf": token.group(1), "op": "down", "confirm": "1"},
-    )
-    assert status == 303 and "lifecycle:down" in env.ops.calls
+    assert c.req("POST", "/stacks/netbox/action", form_for(c, op="down"))[0] == 400
+    assert "lifecycle:down" not in env.ops.calls
 
 
 def test_lifecycle_rejects_unknown_operations_missing_csrf_and_unmanaged_stacks(
@@ -693,3 +691,42 @@ def test_every_screen_uses_the_dark_theme(env: Env) -> None:
         assert "color-scheme:dark" in page
     _, logs, _ = c.req("GET", "/stacks/netbox/logs?embed=1")
     assert "color-scheme:dark" in logs  # the embedded pane too
+
+
+def test_the_card_list_does_not_wait_for_docker_after_the_first_view(env: Env) -> None:
+    c = env.client()
+    c.req("GET", "/stacks")
+    first = env.ops.calls.count("stats")
+    assert first == 2  # both stacks, computed once (in parallel)
+    c.req("GET", "/stacks")
+    c.req("GET", "/stacks")
+    assert env.ops.calls.count("stats") == first  # served from the cache within the TTL
+    # once stale it still answers at once with what it knows, and refreshes behind the response
+    env.clock.t += 60
+    status, body, _ = c.req("GET", "/stacks")
+    assert status == 200 and "<span>CPU</span><span>2.0%</span>" in body
+    for _ in range(100):
+        if env.ops.calls.count("stats") > first:
+            break
+        time.sleep(0.05)
+    assert env.ops.calls.count("stats") > first
+
+
+def test_an_operation_drops_the_cached_card_of_that_stack(env: Env) -> None:
+    c = env.client()
+    c.req("GET", "/stacks")
+    before = env.ops.calls.count("stats")
+    c.req("POST", "/stacks/netbox/action", form_for(c, op="restart"))
+    c.req("GET", "/stacks")
+    assert env.ops.calls.count("stats") == before + 1  # only netbox is looked at again
+
+
+def test_the_header_has_home_and_the_stack_tab_but_no_disabled_screens(
+    env: Env,
+) -> None:
+    c = env.client()
+    _, page, _ = c.req("GET", "/stacks")
+    assert ">Home</a>" in page and "aria-current=page>Stacks" in page
+    assert ">Catalog</a>" not in page  # this setup has no catalog screens
+    _, home, _ = c.req("GET", "/")
+    assert "aria-current=page>Home" in home and "Sign out" in home

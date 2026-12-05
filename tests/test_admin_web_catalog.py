@@ -204,7 +204,7 @@ class Env:
         return c
 
     def register(self, c: Client, stack: str = "local", service: str = "mcp") -> None:
-        assert c.post("/catalog/register", stack=stack, service=service)[0] == 200
+        assert c.post("/catalog/register", stack=stack, service=service)[0] == 303
 
     def close(self) -> None:
         for s in self.servers:
@@ -237,7 +237,7 @@ def test_screens_need_a_session_and_can_be_disabled(env: Env, tmp_path: Path) ->
 def test_every_post_requires_csrf_and_changes_nothing_without_it(env: Env) -> None:
     c = env.client()
     env.register(c)
-    c.post("/clients/create", client_id="muse", name="Muse", kind="muse")
+    c.post("/clients/create", client_id="muse", name="Muse")
     posts = [
         "/catalog/register",
         "/catalog/netbox/preview",
@@ -284,7 +284,7 @@ def test_candidates_registration_and_errors(env: Env) -> None:
     }
     body = c.req("GET", "/catalog")[1]
     assert "invalid" in body and "<b>x</b>" not in body  # reasons are escaped
-    assert c.post("/catalog/register", stack="local", service="mcp")[0] == 200
+    assert c.post("/catalog/register", stack="local", service="mcp")[0] == 303
     assert env.registry.registrations() == {
         "netbox": {"stack": "local", "service": "mcp"}
     }
@@ -292,7 +292,7 @@ def test_candidates_registration_and_errors(env: Env) -> None:
         c.post("/catalog/register", stack="local", service="mcp")[0] == 400
     )  # already registered
     assert c.post("/catalog/register", stack="local", service="nope")[0] == 400
-    assert c.post("/catalog/register", stack="@external", service="remote")[0] == 200
+    assert c.post("/catalog/register", stack="@external", service="remote")[0] == 303
     assert {"netbox", "remote"} == set(env.registry.registrations())
     ev = next(
         e
@@ -310,13 +310,21 @@ def test_candidates_registration_and_errors(env: Env) -> None:
     assert "other" not in env.registry.registrations()
 
 
-def test_tools_start_unpublished_and_are_approved_by_name(env: Env) -> None:
+def test_tools_start_unpublished_and_are_toggled_one_by_one(env: Env) -> None:
     c = env.client()
     env.register(c)
     status, body = c.req("GET", "/catalog/netbox")
     assert status == 200
-    assert body.count("awaiting approval") == 2 and "published</td>" not in body
-    assert "read-only (declared)" in body and "WRITE (or undeclared)" in body
+    assert body.count("Disabled") == 2 and "Enabled" not in body
+    assert "eff-read" in body and "eff-unknown" in body  # Read / UNKNOWN (undeclared)
+    for gone in (
+        "<th>state</th>",
+        "<th>hash</th>",
+        "Approve the selected",
+        "approve</label>",
+    ):
+        assert gone not in body
+    assert ">Preview</button>" in body and ">Refresh</button>" in body
     assert (
         "<script>x</script>" not in body and "&lt;script&gt;" in body
     )  # description escaped
@@ -324,16 +332,36 @@ def test_tools_start_unpublished_and_are_approved_by_name(env: Env) -> None:
     assert (
         c.post("/catalog/netbox/approve", **{"tool:ghost": "1"})[0] == 400
     )  # not in the catalog
-    assert c.post("/catalog/netbox/approve", **{"tool:read": "1"})[0] == 200
+    assert c.post("/catalog/netbox/approve", **{"tool:read": "1"})[0] == 303  # Enable
     snap = env.registry.get("netbox")
     assert snap is not None and env.auth.pending_tools(snap) == ["write"]
     body = c.req("GET", "/catalog/netbox")[1]
-    assert "Unpublish" in body and body.count("awaiting approval") == 1
-    assert c.post("/catalog/netbox/unpublish", tool="read")[0] == 200
+    assert body.count("Enabled") == 1 and body.count("Disabled") == 1
+    assert c.post("/catalog/netbox/unpublish", tool="read")[0] == 303  # Disable
     assert env.auth.pending_tools(snap) == ["read", "write"]
     assert any(e["event"] == "tools_approved" and e["count"] == 1 for e in env.events)
     assert any(
         e["event"] == "tool_unpublished" and e["tool"] == "read" for e in env.events
+    )
+
+
+def test_effect_label_distinguishes_read_write_and_undeclared() -> None:
+    from types import SimpleNamespace
+
+    from src.admin.web.catalog_ui import effect_label
+
+    assert effect_label(SimpleNamespace(annotations={"readOnlyHint": True})) == (
+        "Read",
+        "read",
+    )
+    assert effect_label(SimpleNamespace(annotations={"readOnlyHint": False})) == (
+        "Write",
+        "write",
+    )
+    assert effect_label(SimpleNamespace(annotations={})) == ("UNKNOWN", "unknown")
+    assert effect_label(SimpleNamespace(annotations={"readOnlyHint": "yes"})) == (
+        "UNKNOWN",
+        "unknown",
     )
 
 
@@ -392,14 +420,9 @@ def test_refresh_updates_the_catalog_but_new_and_changed_tools_stay_unpublished(
 
 def test_clients_tokens_are_shown_once_and_revocation_is_immediate(env: Env) -> None:
     c = env.client()
-    assert c.post("/clients/create", client_id="Bad Id", name="x", kind="y")[0] == 400
-    assert (
-        c.post("/clients/create", client_id="muse", name="Muse <i>", kind="muse")[0]
-        == 200
-    )
-    assert (
-        c.post("/clients/create", client_id="muse", name="dup", kind="muse")[0] == 400
-    )
+    assert c.post("/clients/create", client_id="Bad Id", name="x")[0] == 400
+    assert c.post("/clients/create", client_id="muse", name="Muse <i>")[0] == 303
+    assert c.post("/clients/create", client_id="muse", name="dup")[0] == 400
     page = c.req("GET", "/clients/muse")[1]
     assert "Muse &lt;i&gt;" in page and "Muse <i>" not in page
     status, body = c.post("/clients/muse/token")
@@ -416,7 +439,7 @@ def test_clients_tokens_are_shown_once_and_revocation_is_immediate(env: Env) -> 
     assert c.post("/clients/muse/token")[0] == 200
     assert c.post("/clients/muse/token")[0] == 409  # at most two active tokens
     assert c.post("/clients/muse/revoke", token_id="ffffffffffff")[0] == 404
-    assert c.post("/clients/muse/revoke", token_id=actor.token_id)[0] == 200
+    assert c.post("/clients/muse/revoke", token_id=actor.token_id)[0] == 303
     assert env.auth.authenticate(token.group(1)) is None  # effective immediately
     assert c.post("/clients/muse/token", expires_at="tomorrow")[0] == 400
     assert c.post("/clients/muse/token", expires_at="2030-01-01T00:00:00Z")[0] == 200
@@ -426,14 +449,14 @@ def test_clients_tokens_are_shown_once_and_revocation_is_immediate(env: Env) -> 
 
 def test_disabling_a_client_stops_its_tokens(env: Env) -> None:
     c = env.client()
-    c.post("/clients/create", client_id="muse", name="Muse", kind="muse")
+    c.post("/clients/create", client_id="muse", name="Muse")
     token = re.search(
         r"(ritsu_[0-9a-f]{12}_[A-Za-z0-9_-]{43})", c.post("/clients/muse/token")[1]
     )
     assert token and env.auth.authenticate(token.group(1)) is not None
-    assert c.post("/clients/muse/disable")[0] == 200
+    assert c.post("/clients/muse/disable")[0] == 303
     assert env.auth.authenticate(token.group(1)) is None
-    assert c.post("/clients/muse/enable")[0] == 200
+    assert c.post("/clients/muse/enable")[0] == 303
     assert env.auth.authenticate(token.group(1)) is not None
 
 
@@ -475,15 +498,15 @@ def test_no_page_nests_forms_and_the_top_published_tool_can_be_unpublished(
 ) -> None:
     c = env.client()
     env.register(c)
-    assert c.post("/catalog/netbox/approve", **{"tool:read": "1"})[0] == 200
-    c.post("/clients/create", client_id="muse", name="Muse", kind="muse")
+    assert c.post("/catalog/netbox/approve", **{"tool:read": "1"})[0] == 303
+    c.post("/clients/create", client_id="muse", name="Muse")
     for path in ("/catalog", "/catalog/netbox", "/clients", "/clients/muse"):
         assert_no_nested_forms(c.req("GET", path)[1])
-    # mixed state: one published (first row) and one awaiting approval
+    # mixed state: one enabled (first row) and one disabled; no outer form wraps the table
     body = c.req("GET", "/catalog/netbox")[1]
-    assert "form=approve" in body and "<button form=approve>" in body
-    assert body.index("Unpublish") < body.index("form=approve name=")
-    assert c.post("/catalog/netbox/unpublish", tool="read")[0] == 200
+    assert "form=approve" not in body
+    assert body.index("Enabled") < body.index("Disabled")
+    assert c.post("/catalog/netbox/unpublish", tool="read")[0] == 303
 
 
 def test_rules_are_validated_scoped_to_the_client_and_decide_access(env: Env) -> None:
@@ -491,18 +514,18 @@ def test_rules_are_validated_scoped_to_the_client_and_decide_access(env: Env) ->
     env.register(c)
     snap = env.registry.get("netbox")
     assert snap is not None
-    c.post("/clients/create", client_id="muse", name="Muse", kind="muse")
-    c.post("/clients/create", client_id="other", name="Other", kind="x")
+    c.post("/clients/create", client_id="muse", name="Muse")
+    c.post("/clients/create", client_id="other", name="Other")
     env.auth.approve_tools(snap)
     assert (
         c.post("/clients/muse/rule-add", server="netbox", tool="*", effect="allow")[0]
-        == 200
+        == 303
     )
     assert (
         c.post("/clients/muse/rule-add", server="netbox", tool="write", effect="deny")[
             0
         ]
-        == 200
+        == 303
     )
     assert (
         c.post("/clients/muse/rule-add", server="netbox", tool="typo", effect="allow")[
@@ -532,7 +555,7 @@ def test_rules_are_validated_scoped_to_the_client_and_decide_access(env: Env) ->
         c.post("/clients/other/rule-remove", rule_id=str(rule_id))[0] == 404
     )  # not its rule
     assert c.post("/clients/muse/rule-remove", rule_id="abc")[0] == 400
-    assert c.post("/clients/muse/rule-remove", rule_id=str(rule_id))[0] == 200
+    assert c.post("/clients/muse/rule-remove", rule_id=str(rule_id))[0] == 303
     assert not env.auth.authorize(actor, "netbox", "read", snap).allow  # no allow left
     kinds = [e["event"] for e in env.events]
     assert kinds.count("rule_added") == 2 and "rule_removed" in kinds
@@ -652,3 +675,76 @@ def test_a_lost_catalog_can_be_rebuilt_from_the_ui(env: Env) -> None:
     status, page = c.post("/catalog/netbox/refresh")
     assert status == 502 and "unreachable" in page
     assert env.registry.get("netbox") is None
+
+
+def test_actions_return_to_the_screen_they_came_from_and_show_the_new_row(
+    env: Env,
+) -> None:
+    c = env.client()
+    env.register(c)
+    snap = env.registry.get("netbox")
+    assert snap is not None
+    assert c.post("/clients/create", client_id="muse", name="Muse")[0] == 303
+    assert "muse" in c.req("GET", "/clients")[1]  # the new row, no "created" page
+    env.auth.approve_tools(snap)
+    assert (
+        c.post("/clients/muse/rule-add", server="netbox", tool="read", effect="allow")[
+            0
+        ]
+        == 303
+    )
+    page = c.req("GET", "/clients/muse")[1]
+    assert "<td>read</td><td>allow</td>" in page
+    rule = env.auth.rules("muse")[0]
+    assert c.post("/clients/muse/rule-remove", rule_id=str(rule.id))[0] == 303
+    assert env.auth.rules("muse") == []
+    assert c.post("/clients/muse/disable")[0] == 303
+    assert "DISABLED" in c.req("GET", "/clients/muse")[1]
+    # the token is the one result that must be shown (once)
+    status, body = c.post("/clients/muse/token")
+    assert status == 200 and "shown only once" in body
+
+
+def test_clients_have_no_kind_and_can_be_deleted_with_a_confirmation(env: Env) -> None:
+    c = env.client()
+    env.register(c)
+    snap = env.registry.get("netbox")
+    assert snap is not None
+    c.post("/clients/create", client_id="muse", name="Muse")
+    body = c.req("GET", "/clients")[1]
+    assert "<th>kind</th>" not in body and "kind <input" not in body
+    assert "kind" not in c.req("GET", "/clients/muse")[1].replace("kind of", "")
+    env.auth.approve_tools(snap)
+    c.post("/clients/muse/rule-add", server="netbox", tool="read", effect="allow")
+    token = c.post("/clients/muse/token")[1]
+    plain = re.search(r"ritsu_[0-9a-f]{12}_[A-Za-z0-9_-]{43}", token)
+    assert plain and env.auth.authenticate(plain.group(0)) is not None
+    # the first request only asks; nothing is removed yet
+    status, ask = c.post("/clients/muse/delete")
+    assert status == 200 and "cannot be undone" in ask and env.auth.list_clients()
+    assert c.post("/clients/muse/delete", confirm="1")[0] == 303
+    assert env.auth.list_clients() == [] and env.auth.rules() == []
+    assert env.auth.authenticate(plain.group(0)) is None  # its token died with it
+    assert any(
+        e["event"] == "client_deleted" and e["client_id"] == "muse" for e in env.events
+    )
+    assert c.req("GET", "/clients/muse")[0] == 404
+    assert c.post("/clients/muse/delete", confirm="1")[0] == 404
+
+
+def test_navigation_has_home_and_only_the_enabled_screens(env: Env) -> None:
+    c = env.client()
+    _, page = c.req("GET", "/catalog")
+    for label in ("Home", "Catalog", "Clients", "Status"):
+        assert f">{label}</a>" in page
+    assert ">Stacks</a>" not in page  # this setup has no stack screens
+    assert "aria-current=page>Catalog" in page
+    # the old text line of links is gone
+    assert "<p><a href='/catalog'>catalog</a> |" not in page
+    assert "gateway status</a>" not in c.req("GET", "/")[1]
+
+
+def test_login_is_a_centered_panel(env: Env) -> None:
+    status, page = Client(env.port).req("GET", "/login")
+    assert status == 200 and "class=center" in page and "class='panel login'" in page
+    assert "RITSU Console" in page

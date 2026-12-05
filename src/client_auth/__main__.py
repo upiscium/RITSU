@@ -31,7 +31,6 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("client-add")
     c.add_argument("client_id")
     c.add_argument("--name", required=True)
-    c.add_argument("--kind", required=True)
     sub.add_parser("client-list")
     t = sub.add_parser("token-issue")
     t.add_argument("client_id")
@@ -59,14 +58,10 @@ def main(argv: list[str] | None = None) -> int:
     state = Path(args.state_dir)
     try:
         if args.cmd == "client-add":
-            svc.create_client(args.client_id, args.name, args.kind)
+            svc.create_client(args.client_id, args.name)
         elif args.cmd == "client-list":
             for row in svc.list_clients():
-                print(
-                    row["client_id"],
-                    row["kind"],
-                    "enabled" if row["enabled"] else "disabled",
-                )
+                print(row["client_id"], "enabled" if row["enabled"] else "disabled")
         elif args.cmd == "token-issue":
             token_id, plaintext = svc.issue_token(args.client_id, args.expires_at)
             print(f"token_id: {token_id}", file=sys.stderr)

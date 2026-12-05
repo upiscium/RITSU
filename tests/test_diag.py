@@ -134,7 +134,7 @@ def test_gateway_logs_the_cause_and_hides_it_from_the_client(
 ) -> None:
     monkeypatch.delenv("RITSU_LOG_EXCEPTION_MESSAGES", raising=False)
     auth = AuthService(tmp_path / "auth.sqlite3")
-    auth.create_client("muse", "Muse", "muse")
+    auth.create_client("muse", "Muse")
     _, token = auth.issue_token("muse")
     cfg = GatewayConfig(
         allowed_hosts=frozenset({"gw.test"}),

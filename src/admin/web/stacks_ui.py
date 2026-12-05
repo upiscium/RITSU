@@ -14,6 +14,7 @@ import re
 import secrets
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -34,7 +35,14 @@ _SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 PROPOSAL_TTL = 600.0
 
 
-ACTIONS = ("up", "stop", "restart", "down")
+ACTIONS = ("up", "stop", "restart")
+LABELS = {"up": "Start", "stop": "Stop", "restart": "Restart"}
+DONE = {
+    **LABELS,
+    "applied": "Saved (run Update to recreate the containers)",
+    "rolled-back": "Rolled back",
+}
+USAGE_TTL = 5.0
 # The detail page embeds the live log pane (same origin only); everything else stays frame-less.
 DETAIL_CSP = (
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
@@ -119,7 +127,6 @@ class StackOps(Protocol):
     def logs(self, stack: str, service: str | None = None, tail: int = 200) -> str: ...
     def stop(self, stack: str, services: list[str] | None = None) -> str: ...
     def restart(self, stack: str, services: list[str] | None = None) -> str: ...
-    def down(self, stack: str) -> str: ...
     def up(
         self,
         stack: str,
@@ -213,6 +220,11 @@ class StacksUI:
         self._audit = audit or (lambda event: None)
         self._pending: dict[str, tuple[Proposal, str, float]] = {}
         self._lock = threading.Lock()
+        # Card data per stack: (taken at, label, css, usage). docker stats alone takes ~2 s.
+        self._cards: dict[
+            str, tuple[float, str, str, tuple[float, float, str] | None]
+        ] = {}
+        self._refreshing = False
 
     @property
     def max_form_bytes(self) -> int:
@@ -260,6 +272,49 @@ class StacksUI:
         ram = sum(_used_bytes(str(s.get("MemUsage", ""))) for s in stats)
         mem_pct = sum(_percent(str(s.get("MemPerc", ""))) for s in stats)
         return cpu, mem_pct, _human(ram)
+
+    def _card_data(
+        self, name: str
+    ) -> tuple[float, str, str, tuple[float, float, str] | None]:
+        label, css, _ = self._state(name)
+        usage = self._usage(name) if css not in ("stopped", "unavailable") else None
+        return self._clock(), label, css, usage
+
+    def _refresh_cards(self, names: list[str]) -> None:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for name, data in zip(names, pool.map(self._card_data, names), strict=True):
+                with self._lock:
+                    self._cards[name] = data
+
+    def _cards_for(
+        self, names: list[str]
+    ) -> dict[str, tuple[float, str, str, tuple[float, float, str] | None]]:
+        """Stale-while-revalidate: show what is known at once, refresh behind the response.
+
+        The first view computes all stacks in parallel; afterwards a page never waits for docker.
+        """
+        with self._lock:
+            missing = [n for n in names if n not in self._cards]
+        if missing:
+            self._refresh_cards(missing)
+        now = self._clock()
+        with self._lock:
+            stale = [n for n in names if now - self._cards[n][0] > USAGE_TTL]
+            start = bool(stale) and not self._refreshing
+            if start:
+                self._refreshing = True
+            snapshot = {n: self._cards[n] for n in names}
+        if start:
+
+            def work() -> None:
+                try:
+                    self._refresh_cards(stale)
+                finally:
+                    with self._lock:
+                        self._refreshing = False
+
+            threading.Thread(target=work, daemon=True).start()
+        return snapshot
 
     @staticmethod
     def _meter(label: str, text: str, percent: float, hot_at: float = 85.0) -> str:
@@ -309,9 +364,9 @@ class StacksUI:
     def _list(self) -> Response:
         cards, counts = [], {"running": 0, "attention": 0, "stopped": 0}
         names = self._stacks.list()
+        data = self._cards_for(names)
         for name in names:
-            label, css, _ = self._state(name)
-            usage = self._usage(name) if css not in ("stopped", "unavailable") else None
+            _, label, css, usage = data[name]
             if css == "running":
                 counts["running"] += 1
             elif css == "stopped":
@@ -351,8 +406,8 @@ class StacksUI:
         return (
             "<div class=toolbar>"
             f"<span class='badge s-{_e(css)}'>{_e(label)}</span>"
-            f"{button('up', 'Up', 'primary')}{button('restart', 'Restart')}"
-            f"{button('stop', 'Stop')}{button('down', 'Down')}"
+            f"{button('up', 'Start', 'primary')}{button('stop', 'Stop')}"
+            f"{button('restart', 'Restart')}"
             f"<form method=post action='/stacks/{_e(stack)}/update'>{self._csrf(csrf)}"
             "<button title='Pull, rebuild and restart (rolls back on failure)'>Update</button></form>"
             "</div>"
@@ -374,7 +429,9 @@ class StacksUI:
         )
         done = query.get("done", "")
         banner = (
-            f"<div class='banner ok'>{_e(done)}: done</div>" if done in ACTIONS else ""
+            f"<div class='banner ok'>{_e(DONE[done])}: done</div>"
+            if done in DONE
+            else ""
         )
         editor = (
             f"<form method=post action='/stacks/{_e(stack)}/propose'>{self._csrf(csrf)}"
@@ -441,17 +498,6 @@ class StacksUI:
         op = form.get("op", "")
         if op not in ACTIONS:
             return Response(400, "<p>unknown action</p>")
-        if op == "down" and form.get("confirm") != "1":
-            return self._page(
-                f"Down {stack}?",
-                "<p>This removes the stack's containers and networks. Volumes and images "
-                "are kept; <b>Up</b> recreates the containers.</p>"
-                f"<form method=post action='/stacks/{_e(stack)}/action'>"
-                f"<input type=hidden name=csrf value='{_e(form.get('csrf', ''))}'>"
-                "<input type=hidden name=op value=down><input type=hidden name=confirm value=1>"
-                "<button class=primary>Remove containers</button></form>"
-                f"<p><a href='/stacks/{_e(stack)}'>cancel</a></p>",
-            )
         try:
             with stack_lock(self._stacks.path(stack)):
                 getattr(self._ops, op)(stack)
@@ -471,6 +517,8 @@ class StacksUI:
                 f"{op} failed",
                 f"<p>{_e(msg)}</p><p><a href='/stacks/{_e(stack)}'>back</a></p>",
             )
+        with self._lock:
+            self._cards.pop(stack, None)
         self._audit(
             {
                 "event": "stack_action",
@@ -539,12 +587,8 @@ class StacksUI:
             return Response(409, "<p>another operation is running on this stack</p>")
         except InvalidProposal as exc:
             return Response(400, f"<p>{_e(exc)}</p>")
-        return self._page(
-            "Applied",
-            f"<p>Saved. Previous version kept as {_e(version)}. "
-            "Run Update to recreate the containers.</p>"
-            f"<p><a href='/stacks/{_e(stack)}'>back</a></p>",
-        )
+        del version  # it shows up in the Versions list of the detail page
+        return Response(303, "", {"Location": f"/stacks/{stack}?done=applied"})
 
     def _rollback(self, stack: str, form: dict[str, str], user: str) -> Response:
         try:
@@ -553,11 +597,8 @@ class StacksUI:
             return Response(400, f"<p>{_e(exc)}</p>")
         except StackBusy:
             return Response(409, "<p>another operation is running on this stack</p>")
-        return self._page(
-            "Rolled back",
-            f"<p>Restored. The state before the rollback was kept as {_e(new_version)}.</p>"
-            f"<p><a href='/stacks/{_e(stack)}'>back</a></p>",
-        )
+        del new_version  # the state before the rollback is listed under Versions
+        return Response(303, "", {"Location": f"/stacks/{stack}?done=rolled-back"})
 
     # ---- update ---------------------------------------------------------------
     def _update(self, stack: str, user: str) -> Response:
@@ -565,6 +606,8 @@ class StacksUI:
             result = self._updater.update(stack, user)
         except StackBusy:
             return Response(409, "<p>another operation is running on this stack</p>")
+        with self._lock:
+            self._cards.pop(stack, None)
         rows = [
             f"<li>status: <b>{_e(result.status)}</b></li>",
             f"<li>steps: {_e(', '.join(result.steps) or '-')}</li>",

@@ -37,12 +37,12 @@ def test_auth_database_is_group_readable_for_the_gateway_only_when_shared(
     tmp_path: Path,
 ) -> None:
     plain = tmp_path / "plain.sqlite3"
-    AuthService(plain).create_client("muse", "Muse", "muse")
+    AuthService(plain).create_client("muse", "Muse")
     assert mode(plain) == 0o600  # default: owner only
 
     shared = tmp_path / "shared.sqlite3"
     writer = AuthService(shared, shared=SharedAccess(group=GROUP))
-    writer.create_client("muse", "Muse", "muse")
+    writer.create_client("muse", "Muse")
     assert mode(shared) == 0o640 and shared.stat().st_gid == GID
     reader = AuthService(shared, read_only=True)  # what the gateway does
     assert [c["client_id"] for c in reader.list_clients()] == ["muse"]
@@ -52,7 +52,7 @@ def test_an_existing_private_database_is_opened_up_when_sharing_is_turned_on(
     tmp_path: Path,
 ) -> None:
     db = tmp_path / "auth.sqlite3"
-    AuthService(db).create_client("muse", "Muse", "muse")
+    AuthService(db).create_client("muse", "Muse")
     assert mode(db) == 0o600
     AuthService(db, shared=SharedAccess(group=GROUP))  # e.g. after enabling state_group
     assert mode(db) == 0o640 and db.stat().st_gid == GID

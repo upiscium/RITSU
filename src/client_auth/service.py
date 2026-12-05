@@ -87,7 +87,7 @@ class AuthService:
         self._oplog({"event": event, "at": self._now(), **fields})
 
     # -- accounts -------------------------------------------------------
-    def create_client(self, client_id: str, display_name: str, kind: str) -> None:
+    def create_client(self, client_id: str, display_name: str) -> None:
         if not _CLIENT_RE.fullmatch(client_id):
             raise AuthError(f"invalid client_id: {client_id!r}")
         with self._connect() as db:
@@ -96,10 +96,22 @@ class AuthService:
             ).fetchone():
                 raise AuthError(f"client exists: {client_id}")
             db.execute(
-                "INSERT INTO clients(client_id, display_name, kind) VALUES (?,?,?)",
-                (client_id, display_name, kind),
+                "INSERT INTO clients(client_id, display_name) VALUES (?,?)",
+                (client_id, display_name),
             )
         self._log("client_created", client_id=client_id)
+
+    def delete_client(self, client_id: str) -> None:
+        """Remove the client with its tokens and rules; its tokens stop working at once."""
+        with self._connect() as db:
+            if not db.execute(
+                "SELECT 1 FROM clients WHERE client_id=?", (client_id,)
+            ).fetchone():
+                raise AuthError(f"unknown client: {client_id}")
+            db.execute("DELETE FROM rules WHERE client_id=?", (client_id,))
+            db.execute("DELETE FROM tokens WHERE client_id=?", (client_id,))
+            db.execute("DELETE FROM clients WHERE client_id=?", (client_id,))
+        self._log("client_deleted", client_id=client_id)
 
     def set_enabled(self, client_id: str, enabled: bool) -> None:
         with self._connect() as db:

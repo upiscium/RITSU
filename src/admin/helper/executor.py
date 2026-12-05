@@ -28,7 +28,6 @@ VERBS = (
     "images",
     "stop",
     "restart",
-    "down",
     "stats",
 )
 
@@ -59,7 +58,7 @@ class DockerCompose:
         self._docker = docker_bin
         t = {"config": 60, "ps": 60, "logs": 60, "images": 60}
         t |= {"pull": 900, "build": 1800, "up": 900}
-        t |= {"stop": 180, "restart": 300, "down": 300, "stats": 60}
+        t |= {"stop": 180, "restart": 300, "stats": 60}
         self._timeouts = t | (timeouts or {})
 
     # -- validation -----------------------------------------------------
@@ -254,12 +253,6 @@ class DockerCompose:
             + _services(services)
         )
         return self._run("restart", d, cmd)
-
-    def down(self, stack: Any) -> str:
-        """Remove the stack's containers and networks. Never volumes, images or orphans."""
-        d = self._stack_dir(stack)
-        cmd = self._base(d, [self._active_compose(d)], None) + ["down"]
-        return self._run("down", d, cmd)
 
     def stats(self, stack: Any) -> list[dict[str, Any]]:
         """One-shot CPU / memory of the stack's running containers (never streams)."""
