@@ -10,11 +10,11 @@ use and short-lived. The page never echoes a proposed value back.
 from __future__ import annotations
 
 import html
+import json
 import re
 import secrets
 import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -48,6 +48,11 @@ DETAIL_CSP = (
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
     "frame-src 'self'; frame-ancestors 'none'; base-uri 'none'"
 )
+# The tile list runs one same-origin script that fills the tiles in as docker answers.
+LIST_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; "
+    "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+)
 EMBED_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; "
@@ -58,7 +63,6 @@ EMBED_HEADERS = {
 DARK_BODY = (
     "<style>.wrap{padding:0}body{background:#070916}body::before{display:none}</style>"
 )
-LIST_REFRESH = "15"
 LOG_REFRESH = "5"
 
 CSS = """<style>
@@ -77,10 +81,12 @@ var(--edge) calc(50% + 1px),transparent calc(50% + 1px))}
 a.card::before{content:"";position:absolute;left:0;right:0;bottom:0;height:12px;
 background:repeating-linear-gradient(-45deg,var(--edge) 0 9px,#05060c 9px 18px)}
 a.card:hover{background:rgba(24,18,44,.95)}
-a.card:has(.s-running){--edge:var(--ok)}
-a.card:has(.s-partial),a.card:has(.s-starting),a.card:has(.s-restarting){--edge:var(--warn)}
-a.card:has(.s-unhealthy),a.card:has(.s-unavailable){--edge:var(--bad)}
-a.card:has(.s-stopped){--edge:#6c6a82}
+a.card[data-state=running]{--edge:var(--ok)}
+a.card[data-state=partial],a.card[data-state=starting],a.card[data-state=restarting]{--edge:var(--warn)}
+a.card[data-state=unhealthy],a.card[data-state=unavailable]{--edge:var(--bad)}
+a.card[data-state=stopped]{--edge:#6c6a82}
+a.card[data-state=loading]{--edge:#4a485c;opacity:.7}
+.badge.s-loading{background:#1c1b2b;color:#77748f}
 .card .name{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;
 font:800 1.1rem var(--mincho);letter-spacing:.05em}
 .badge.s-running{background:var(--ok-bg);color:var(--ok)}
@@ -224,7 +230,6 @@ class StacksUI:
         self._cards: dict[
             str, tuple[float, str, str, tuple[float, float, str] | None]
         ] = {}
-        self._refreshing = False
 
     @property
     def max_form_bytes(self) -> int:
@@ -280,48 +285,28 @@ class StacksUI:
         usage = self._usage(name) if css not in ("stopped", "unavailable") else None
         return self._clock(), label, css, usage
 
-    def _refresh_cards(self, names: list[str]) -> None:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for name, data in zip(names, pool.map(self._card_data, names), strict=True):
-                with self._lock:
-                    self._cards[name] = data
-
-    def _cards_for(
-        self, names: list[str]
-    ) -> dict[str, tuple[float, str, str, tuple[float, float, str] | None]]:
-        """Stale-while-revalidate: show what is known at once, refresh behind the response.
-
-        The first view computes all stacks in parallel; afterwards a page never waits for docker.
-        """
-        with self._lock:
-            missing = [n for n in names if n not in self._cards]
-        if missing:
-            self._refresh_cards(missing)
+    def _card(
+        self, name: str
+    ) -> tuple[float, str, str, tuple[float, float, str] | None]:
+        """Card data, reused for a few seconds (docker stats alone takes about 2 s)."""
         now = self._clock()
         with self._lock:
-            stale = [n for n in names if now - self._cards[n][0] > USAGE_TTL]
-            start = bool(stale) and not self._refreshing
-            if start:
-                self._refreshing = True
-            snapshot = {n: self._cards[n] for n in names}
-        if start:
-
-            def work() -> None:
-                try:
-                    self._refresh_cards(stale)
-                finally:
-                    with self._lock:
-                        self._refreshing = False
-
-            threading.Thread(target=work, daemon=True).start()
-        return snapshot
+            hit = self._cards.get(name)
+        if hit is not None and now - hit[0] <= USAGE_TTL:
+            return hit
+        data = self._card_data(name)
+        with self._lock:
+            self._cards[name] = data
+        return data
 
     @staticmethod
-    def _meter(label: str, text: str, percent: float, hot_at: float = 85.0) -> str:
+    def _meter(
+        label: str, text: str, percent: float, hot_at: float = 85.0, key: str = ""
+    ) -> str:
         width = max(0.0, min(100.0, percent))
         hot = " hot" if percent >= hot_at else ""
         return (
-            f"<div class=meter><div class=label><span>{_e(label)}</span><span>{_e(text)}</span></div>"
+            f"<div class=meter data-k='{_e(key)}'><div class=label><span>{_e(label)}</span><span>{_e(text)}</span></div>"
             f"<div class=track role=progressbar aria-label='{_e(label)}' aria-valuemin=0 "
             f"aria-valuemax=100 aria-valuenow={width:.0f}>"
             f"<div class='fill{hot}' style='width:{width:.1f}%'></div></div></div>"
@@ -351,6 +336,7 @@ class StacksUI:
         routes: dict[tuple[str, str], Callable[[], Response]] = {
             ("GET", ""): lambda: self._detail(stack, csrf, query),
             ("GET", "logs"): lambda: self._logs(stack, query),
+            ("GET", "card"): lambda: self._card_json(stack),
             ("POST", "action"): lambda: self._action(stack, form, user),
             ("POST", "propose"): lambda: self._propose(stack, form, user, csrf),
             ("POST", "apply"): lambda: self._apply(stack, form, user),
@@ -362,38 +348,44 @@ class StacksUI:
 
     # ---- screens ----------------------------------------------------------
     def _list(self) -> Response:
-        cards, counts = [], {"running": 0, "attention": 0, "stopped": 0}
+        """Answer at once with grey tiles; the script fills each one in when its data arrives."""
         names = self._stacks.list()
-        data = self._cards_for(names)
+        cards = []
         for name in names:
-            _, label, css, usage = data[name]
-            if css == "running":
-                counts["running"] += 1
-            elif css == "stopped":
-                counts["stopped"] += 1
-            else:
-                counts["attention"] += 1
-            if usage:
-                cpu, mem_pct, ram = usage
-                meters = self._meter("CPU", f"{cpu:.1f}%", cpu) + self._meter(
-                    "RAM", f"{ram} ({mem_pct:.1f}%)", mem_pct
-                )
-            else:
-                meters = self._meter("CPU", "-", 0) + self._meter("RAM", "-", 0)
-            cards.append(
-                f"<a class=card href='/stacks/{_e(name)}'>"
-                f"<div class=name><span>{_e(name)}</span>"
-                f"<span class='badge s-{_e(css)}'>{_e(label)}</span></div>{meters}</a>"
+            meters = self._meter("CPU", "-", 0, key="cpu") + self._meter(
+                "RAM", "-", 0, key="ram"
             )
-        bad = " bad" if counts["attention"] else ""
+            cards.append(
+                f"<a class=card data-state=loading data-stack='{_e(name)}' "
+                f"href='/stacks/{_e(name)}'>"
+                f"<div class=name><span>{_e(name)}</span>"
+                f"<span class='badge s-loading'>loading</span></div>{meters}</a>"
+            )
         chips = (
             f"<div class=summary><span class=chip>{len(names)} stacks</span>"
-            f"<span class=chip>{counts['running']} running</span>"
-            f"<span class=chip>{counts['stopped']} stopped</span>"
-            f"<span class='chip{bad}'>{counts['attention']} need attention</span></div>"
+            "<span class=chip id=chip-running>… running</span>"
+            "<span class=chip id=chip-stopped>… stopped</span>"
+            "<span class=chip id=chip-attention>… need attention</span></div>"
         )
-        body = f"{chips}<div class=cards>{''.join(cards) or '<p>no managed stacks</p>'}</div>"
-        return self._page("Managed stacks", body, {"Refresh": LIST_REFRESH})
+        body = (
+            f"{chips}<div class=cards>{''.join(cards) or '<p>no managed stacks</p>'}</div>"
+            "<noscript><p class=muted>Turn on scripts to see the state and the load.</p></noscript>"
+            "<script src='/assets/stacks.js'></script>"
+        )
+        return self._page("Managed stacks", body, {"Content-Security-Policy": LIST_CSP})
+
+    def _card_json(self, stack: str) -> Response:
+        _, label, css, usage = self._card(stack)
+        cpu = ram = None
+        if usage:
+            cpu_pct, mem_pct, ram_text = usage
+            cpu = {"text": f"{cpu_pct:.1f}%", "pct": cpu_pct}
+            ram = {"text": f"{ram_text} ({mem_pct:.1f}%)", "pct": mem_pct}
+        return Response(
+            200,
+            json.dumps({"label": label, "css": css, "cpu": cpu, "ram": ram}),
+            {"Content-Type": "application/json; charset=utf-8"},
+        )
 
     def _toolbar(self, stack: str, csrf: str, label: str, css: str) -> str:
         def button(op: str, text: str, cls: str = "") -> str:

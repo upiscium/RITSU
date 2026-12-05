@@ -231,7 +231,9 @@ def test_screens_need_a_session_and_can_be_disabled(env: Env, tmp_path: Path) ->
         assert "/catalog" not in c.req("GET", "/")[1]  # no dangling links when disabled
     finally:
         off.close()
-    assert "/catalog" in env.client().req("GET", "/")[1]
+    assert (
+        env.client().req("GET", "/")[0] == 303
+    )  # no home screen: on to the first screen
 
 
 def test_every_post_requires_csrf_and_changes_nothing_without_it(env: Env) -> None:
@@ -735,13 +737,13 @@ def test_clients_have_no_kind_and_can_be_deleted_with_a_confirmation(env: Env) -
 def test_navigation_has_home_and_only_the_enabled_screens(env: Env) -> None:
     c = env.client()
     _, page = c.req("GET", "/catalog")
-    for label in ("Home", "Catalog", "Clients", "Status"):
+    for label in ("Catalog", "Clients", "Status"):
         assert f">{label}</a>" in page
+    assert ">Home</a>" not in page
     assert ">Stacks</a>" not in page  # this setup has no stack screens
     assert "aria-current=page>Catalog" in page
     # the old text line of links is gone
     assert "<p><a href='/catalog'>catalog</a> |" not in page
-    assert "gateway status</a>" not in c.req("GET", "/")[1]
 
 
 def test_login_is_a_centered_panel(env: Env) -> None:
