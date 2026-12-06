@@ -83,6 +83,9 @@ VMの作成・ACL変更・デプロイは、別途Human承認を取ってから�
    `systemd-analyze security ritsu-gateway ritsu-admin-web ritsu-admin-helper` の結果を記録する。
 8. **管理対象スタック**: `/opt/stacks/<name>/` を `ritsu-admin:ritsu-helper`、ディレクトリ 2750、
    ファイル 0640 で置き、`managed_stacks`（管理Webとヘルパーの両方）に名前を追加する。
+   **`ritsu.mcp.*` ラベルの値は固定値にする。** RITSU はラベルを `docker compose config --no-interpolate` で読むため、`${...}`
+   （`${PORT:-18100}` など）を書くと、候補が「variables are not expanded」で無効になり、登録できない（KASANE の実機確認で発見）。
+   ポートなどを `.env` で変える場合も、ラベルの値は書き換える。
 
 ## 管理Webの画面
 
