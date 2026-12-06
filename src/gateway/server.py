@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from urllib.parse import urlsplit
 
 from src.client_auth.service import Actor, AuthService
 from src.diag import log_internal_error
+from src.mcp_catalog.labels import IDENTITY_HEADER
 from src.mcp_catalog.snapshot import CatalogSnapshot
 from src.netutil import effective_client, in_networks
 
@@ -27,6 +29,10 @@ from .config import RESERVED_NAMES, GatewayConfig
 from .sessions import SessionTable
 from .upstream import UpstreamError, UpstreamResponse, Upstreams, open_upstream
 
+# What the gateway guarantees to an upstream that opted in: the authenticated client_id, as this header.
+# Built here from scratch; nothing the client sent under X-Ritsu-* is ever forwarded.
+IDENTITY_HEADER_NAME = "X-Ritsu-Client"
+_IDENTITY_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 ERR_FORBIDDEN = -32001
 ERR_BUSY = -32002
 ERR_UPSTREAM = -32003
@@ -45,6 +51,7 @@ class ServerInfo:
     endpoint: str
     upstream: str
     snapshot: CatalogSnapshot | None
+    identity: str | None = None  # "header": the upstream opted in to X-Ritsu-Client
 
 
 class Resolver(Protocol):
@@ -74,7 +81,7 @@ class StateResolver:
         endpoint = snap.endpoint
         if endpoint is None:
             endpoint = urlsplit(snap.source).path.strip("/")
-        return ServerInfo(server, endpoint, snap.source, snap)
+        return ServerInfo(server, endpoint, snap.source, snap, snap.identity)
 
 
 @dataclass
@@ -90,6 +97,8 @@ class Ctx:
     # Who is on the other end, as seen through the trusted proxies (the TCP peer otherwise).
     source_ip: str | None = None
     https: bool | None = None
+    # True when the authenticated client_id was sent to the upstream (declared by the upstream).
+    identity: bool | None = None
 
 
 class Gateway:
@@ -122,6 +131,7 @@ class Gateway:
             "tool": ctx.tool,
             "source_ip": ctx.source_ip,
             "https": ctx.https,
+            "identity": ctx.identity,
             "outcome": outcome,
             "http_status": ctx.status,
             "duration_ms": int((time.monotonic() - ctx.start) * 1000),
@@ -520,6 +530,18 @@ class Gateway:
                 upstream_sid: str | None,
                 consume: Any,
             ) -> None:
+                headers = self._up_headers(upstream_sid)
+                ctx.identity = False
+                if info.identity == IDENTITY_HEADER:
+                    # The upstream declared that it wants to know who calls. Only the
+                    # client_id (never the token or its id), and only a well-formed one.
+                    if not _IDENTITY_RE.fullmatch(ctx.client_id or ""):
+                        self._error(
+                            ctx, 403, rid, ERR_FORBIDDEN, "identity not allowed"
+                        )
+                        return gw.safe_log(ctx, "identity_rejected")
+                    headers[IDENTITY_HEADER_NAME] = str(ctx.client_id)
+                    ctx.identity = True
                 # Record the decision BEFORE anything is forwarded; if the audit
                 # log cannot be written, nothing is forwarded (fail closed).
                 try:
@@ -536,7 +558,7 @@ class Gateway:
                         method,
                         info.upstream,
                         body,
-                        self._up_headers(upstream_sid),
+                        headers,
                         gw.config.connect_timeout,
                         gw.config.read_timeout,
                     )

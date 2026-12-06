@@ -750,3 +750,16 @@ def test_login_is_a_centered_panel(env: Env) -> None:
     status, page = Client(env.port).req("GET", "/login")
     assert status == 200 and "class=center" in page and "class='panel login'" in page
     assert "RITSU Console" in page
+
+
+def test_the_server_page_says_when_the_client_id_is_sent_to_the_upstream(
+    env: Env,
+) -> None:
+    c = env.client()
+    env.register(c)
+    assert "X-Ritsu-Client" not in c.req("GET", "/catalog/netbox")[1]
+    path = env.tmp / "state" / "catalog.json"
+    cat = json.loads(path.read_text())
+    cat["netbox"]["identity"] = "header"
+    path.write_text(json.dumps(cat))
+    assert "X-Ritsu-Client" in c.req("GET", "/catalog/netbox")[1]

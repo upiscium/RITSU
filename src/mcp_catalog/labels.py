@@ -16,7 +16,10 @@ KEY_NAME = PREFIX + "name"
 KEY_ENDPOINT = PREFIX + "endpoint"
 KEY_UPSTREAM = PREFIX + "upstream"
 KEY_HEALTH = PREFIX + "health"
-_KNOWN = {KEY_ENABLE, KEY_NAME, KEY_ENDPOINT, KEY_UPSTREAM, KEY_HEALTH}
+KEY_IDENTITY = PREFIX + "identity"
+_KNOWN = {KEY_ENABLE, KEY_NAME, KEY_ENDPOINT, KEY_UPSTREAM, KEY_HEALTH, KEY_IDENTITY}
+# The only identity mode: send the authenticated client_id to this upstream as a header.
+IDENTITY_HEADER = "header"
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _ENDPOINT_RE = re.compile(r"^[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)*$")
@@ -34,6 +37,8 @@ class Candidate:
     endpoint: str
     upstream: str
     health: str | None = None
+    # "header" = the upstream opted in to receive the authenticated client_id (X-Ritsu-Client).
+    identity: str | None = None
 
 
 def parse_candidate(
@@ -60,4 +65,9 @@ def parse_candidate(
         raise LabelError("upstream must be an http(s) URL (Streamable HTTP only)")
     if parts.username or parts.password:
         raise LabelError("upstream must not embed credentials")
-    return Candidate(stack, service, name, endpoint, upstream, labels.get(KEY_HEALTH))
+    identity = labels.get(KEY_IDENTITY)
+    if identity is not None and identity != IDENTITY_HEADER:
+        raise LabelError(f'invalid {KEY_IDENTITY}: {identity!r} (only "header")')
+    return Candidate(
+        stack, service, name, endpoint, upstream, labels.get(KEY_HEALTH), identity
+    )
