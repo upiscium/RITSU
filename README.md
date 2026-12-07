@@ -2,7 +2,7 @@
 
 **MCP サーバ統合・公開基盤** — 自作 MCP サーバを登録・カタログ化し、認証付きでクライアントへ公開・運用管理する。
 
-> **Status: 設計改訂済み（revision `v1-2026-11-29`、Epic #18）・実装はこれから。** ゲートウェイ、レジストリ、管理 UI はまだ利用できません。`src/` にあるのは旧設計（Core v0.1）の実装で、現行アーキテクチャの一部ではなく、処分は #20 で行います。
+> **Status: v0.1.0-rc.1**（設計 revision `v1-2026-11-29`、Epic #18）。ゲートウェイ、レジストリ／カタログ、クライアントとトークン、管理 WebUI、配置キットを実装済みで、専用VMで稼働している。範囲外・既知の制約は、下の「Known limitations」と [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## Purpose
 
@@ -19,12 +19,22 @@ RITSU の責任は「MCP サーバを安全に統合して公開すること」�
 
 MCP サーバへの直接接続（バイパス）への対処は **Not Supported** です。RITSU の制御と監査は RITSU 経由のリクエストにのみ適用されます。ネットワークレベルでの迂回防止は Future Work です。
 
+## Known limitations（v0.1.0）
+
+- **迂回の防止**: ゲートウェイを通らない上流への直接接続は防げない（Not Supported）。
+- **公開の範囲**: ツールのみ。上流のリソース・プロンプトは公開せず、上流からの要求（サーバー起点）は捨てる。
+- **可用性**: ゲートウェイは1台構成（冗長化なし）。障害時は PVE のバックアップから復旧する（復元演習は実施済み）。
+- **監視と通知**: 画面とログはあるが、異常を通知する仕組みはない（Future Work: #71）。
+- **更新**: RITSU 自体の更新は、リリースのディレクトリを置いて切り替える手動の手順（`docs/DEPLOYMENT.md`）。
+
 ## Documents
 
 - [Vision / Scope](docs/VISION.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Security & Authority](docs/SECURITY.md)
 - [Roadmap](docs/ROADMAP.md)
+- [配置手順](docs/DEPLOYMENT.md) と [受入確認](docs/ACCEPTANCE.md)
+- [CI](docs/CI.md)
 
 ## Development environment
 

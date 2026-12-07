@@ -1,6 +1,6 @@
 # RITSU Security & Authority v1
 
-Status: **Design policy / implementation pending** (revision `v1-2026-11-29`, Epic #18)
+Status: **Policy of record; implemented in v0.1.0-rc.1** (revision `v1-2026-11-29`, Epic #18)
 旧 Core v0.1 の Policy / Home Lab 方針は [history/CORE-V0.1-SECURITY.md](history/CORE-V0.1-SECURITY.md)（現行仕様ではない）。
 
 ## Trust model
