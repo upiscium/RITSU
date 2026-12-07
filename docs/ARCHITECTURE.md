@@ -1,6 +1,6 @@
 # RITSU Architecture v1 (Target Design)
 
-Status: **Proposed design, not implemented** (revision `v1-2026-11-29`, Epic #18)
+Status: **Implemented in v0.1.0-rc.1; design of record** (revision `v1-2026-11-29`, Epic #18). What is verified, and what is not, is in `docs/ACCEPTANCE.md` and `docs/DEPLOYMENT.md`.
 旧 Core v0.1 設計は [history/CORE-V0.1-ARCHITECTURE.md](history/CORE-V0.1-ARCHITECTURE.md)（現行仕様ではない）。
 
 ## Planes

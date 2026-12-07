@@ -1,6 +1,6 @@
 # RITSU Vision / Scope v1
 
-Status: **Revised direction (revision `v1-2026-11-29`, Epic #18); implementation pending**
+Status: **Direction of record; implemented in v0.1.0-rc.1** (revision `v1-2026-11-29`, Epic #18)
 Date: 2026-11-29
 
 旧設計（Core v0.1、自律実行基盤）は [history/](history/) に分離した。Epic #1 は Epic #18 により supersede される（扱いの確定は #19 / #20）。
