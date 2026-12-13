@@ -228,6 +228,7 @@ class Env:
             if with_ui
             else None
         )  # type: ignore[arg-type]
+        self.ui = ui
         cfg = WebConfig(
             binds=(("127.0.0.1", 0),),
             allowed_hosts=frozenset({HOST}),
@@ -736,9 +737,82 @@ def test_a_card_is_reused_for_a_few_seconds(env: Env) -> None:
     c.req("GET", "/stacks/netbox/card")
     c.req("GET", "/stacks/netbox/card")
     assert env.ops.calls.count("stats") == first  # served from the cache within the TTL
-    env.clock.t += 60  # expired: asked again
+    env.clock.t += 60  # expired: shown at once, asked again in the background
     c.req("GET", "/stacks/netbox/card")
+    assert env.ui is not None
+    env.ui.wait_for_refreshes()
     assert env.ops.calls.count("stats") == first + 1
+
+
+def test_an_expired_card_is_shown_at_once_while_docker_is_asked_in_the_background(
+    env: Env,
+) -> None:
+    c = env.client()
+    first = json.loads(c.req("GET", "/stacks/netbox/card")[1])
+    gate = threading.Event()
+    real_stats = env.ops.stats
+
+    def slow_stats(stack: str) -> list[dict[str, Any]]:
+        gate.wait(10)  # docker is slow now
+        return real_stats(stack)
+
+    env.ops.stats = slow_stats  # type: ignore[method-assign]
+    env.clock.t += 60
+    again = json.loads(
+        c.req("GET", "/stacks/netbox/card")[1]
+    )  # must not wait for docker
+    assert again == first
+    c.req("GET", "/stacks/netbox/card")  # still one refresh in flight, not two
+    gate.set()
+    assert env.ui is not None
+    env.ui.wait_for_refreshes()
+    assert env.ops.calls.count("stats") == 2
+
+
+def test_a_card_older_than_the_stale_limit_waits_for_fresh_data(env: Env) -> None:
+    c = env.client()
+    c.req("GET", "/stacks/netbox/card")
+    env.ops.health = "healthy"
+    env.clock.t += 200  # older than the stale limit (the session is still valid)
+    before = env.ops.calls.count("stats")
+    c.req("GET", "/stacks/netbox/card")
+    assert (
+        env.ops.calls.count("stats") == before + 1
+    )  # asked synchronously, no stale answer
+
+
+def test_an_unreachable_docker_shows_up_in_the_background_refresh(env: Env) -> None:
+    c = env.client()
+    first = json.loads(c.req("GET", "/stacks/netbox/card")[1])
+    assert first["css"] == "running"
+
+    def down(stack: str) -> list[dict[str, Any]]:
+        raise ComposeError("helper unavailable")
+
+    env.ops.ps = down  # type: ignore[method-assign]
+    env.clock.t += 60
+    assert json.loads(c.req("GET", "/stacks/netbox/card")[1]) == first  # stale, at once
+    assert env.ui is not None
+    env.ui.wait_for_refreshes()
+    assert json.loads(c.req("GET", "/stacks/netbox/card")[1])["css"] == "unavailable"
+
+
+def test_the_collector_keeps_every_card_warm_so_no_request_asks_docker(
+    env: Env,
+) -> None:
+    assert env.ui is not None
+    stop = threading.Event()
+    env.ui.collect_once()  # what one round of the collector does
+    assert env.ops.calls.count("stats") == 2  # netbox and obsidian
+    c = env.client()
+    before = list(env.ops.calls)
+    for name in ("netbox", "obsidian"):
+        assert json.loads(c.req("GET", f"/stacks/{name}/card")[1])["css"] == "running"
+    assert env.ops.calls == before  # served from the collected cards
+    worker = env.ui.start_collector(interval=0.01, stop=stop)
+    stop.set()
+    worker.join(5)
+    assert not worker.is_alive()
 
 
 def test_an_operation_drops_the_cached_card_of_that_stack(env: Env) -> None:
