@@ -42,7 +42,11 @@ DONE = {
     "applied": "Saved (run Update to recreate the containers)",
     "rolled-back": "Rolled back",
 }
-USAGE_TTL = 5.0
+USAGE_TTL = 10.0
+# Seconds between two background rounds over all stacks (fresher than USAGE_TTL on purpose).
+COLLECT_INTERVAL = 8.0
+# A card older than this is not shown stale any more: the request waits for fresh data.
+STALE_MAX = 120.0
 # The detail page embeds the live log pane (same origin only); everything else stays frame-less.
 DETAIL_CSP = (
     "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
@@ -230,6 +234,10 @@ class StacksUI:
         self._cards: dict[
             str, tuple[float, str, str, tuple[float, float, str] | None]
         ] = {}
+        # Stacks whose card is being refreshed in the background (one worker per stack).
+        self._refreshing: dict[str, threading.Thread] = {}
+        # Bumped when an operation drops a card, so a refresh that began before it is discarded.
+        self._epoch: dict[str, int] = {}
 
     @property
     def max_form_bytes(self) -> int:
@@ -288,16 +296,81 @@ class StacksUI:
     def _card(
         self, name: str
     ) -> tuple[float, str, str, tuple[float, float, str] | None]:
-        """Card data, reused for a few seconds (docker stats alone takes about 2 s)."""
+        """Card data, served at once from the last answer (docker stats alone takes about 2 s).
+
+        Fresh within USAGE_TTL. Older (but within STALE_MAX) it is still returned right away
+        while one background worker asks docker again, so a tile never waits on docker once
+        the stack has been seen. Only a stack with no usable answer waits for docker."""
         now = self._clock()
         with self._lock:
             hit = self._cards.get(name)
-        if hit is not None and now - hit[0] <= USAGE_TTL:
-            return hit
+        if hit is not None:
+            age = now - hit[0]
+            if age <= USAGE_TTL:
+                return hit
+            if age <= STALE_MAX:
+                self._refresh_in_background(name)
+                return hit
         data = self._card_data(name)
         with self._lock:
             self._cards[name] = data
         return data
+
+    def _refresh_in_background(self, name: str) -> None:
+        with self._lock:
+            running = self._refreshing.get(name)
+            if running is not None and running.is_alive():
+                return
+            worker = threading.Thread(
+                target=self._refresh, args=(name,), name=f"card-{name}", daemon=True
+            )
+            self._refreshing[name] = worker
+        worker.start()
+
+    def _refresh(self, name: str) -> None:
+        with self._lock:
+            epoch = self._epoch.get(name, 0)
+        data = self._card_data(name)  # docker errors are already folded into the card
+        with self._lock:
+            # A lifecycle operation drops the card; do not bring a pre-operation answer back.
+            if self._epoch.get(name, 0) == epoch:
+                self._cards[name] = data
+
+    def _drop_card(self, name: str) -> None:
+        with self._lock:
+            self._cards.pop(name, None)
+            self._epoch[name] = self._epoch.get(name, 0) + 1
+
+    def collect_once(self) -> None:
+        """Ask docker about every managed stack now (in parallel) and wait for the answers."""
+        for name in self._stacks.list():
+            self._refresh_in_background(name)
+        self.wait_for_refreshes()
+
+    def start_collector(
+        self, interval: float = COLLECT_INTERVAL, stop: threading.Event | None = None
+    ) -> threading.Thread:
+        """Keep every card fresh in the background, so a tile never waits on docker.
+
+        One round at a time: the next one starts ``interval`` seconds after the last one
+        finished, so a slow docker cannot pile rounds up."""
+        stop = stop or threading.Event()
+
+        def loop() -> None:
+            while not stop.is_set():
+                self.collect_once()
+                stop.wait(interval)
+
+        worker = threading.Thread(target=loop, name="card-collector", daemon=True)
+        worker.start()
+        return worker
+
+    def wait_for_refreshes(self) -> None:
+        """Block until the background refreshes started so far are done (tests, shutdown)."""
+        with self._lock:
+            workers = list(self._refreshing.values())
+        for worker in workers:
+            worker.join()
 
     @staticmethod
     def _meter(
@@ -509,8 +582,7 @@ class StacksUI:
                 f"{op} failed",
                 f"<p>{_e(msg)}</p><p><a href='/stacks/{_e(stack)}'>back</a></p>",
             )
-        with self._lock:
-            self._cards.pop(stack, None)
+        self._drop_card(stack)
         self._audit(
             {
                 "event": "stack_action",
@@ -598,8 +670,7 @@ class StacksUI:
             result = self._updater.update(stack, user)
         except StackBusy:
             return Response(409, "<p>another operation is running on this stack</p>")
-        with self._lock:
-            self._cards.pop(stack, None)
+        self._drop_card(stack)
         rows = [
             f"<li>status: <b>{_e(result.status)}</b></li>",
             f"<li>steps: {_e(', '.join(result.steps) or '-')}</li>",

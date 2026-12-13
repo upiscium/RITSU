@@ -43,12 +43,15 @@ def main(argv: list[str] | None = None) -> int:
     stacks = (
         ManagedStacks(cfg.stacks_root, cfg.managed_stacks) if cfg.stacks_root else None
     )
+    stacks_ui = build_stacks_ui(cfg, audit)
+    if stacks_ui is not None:
+        stacks_ui.start_collector()  # tiles are answered from this, never from docker directly
     web = AdminWeb(
         cfg,
         creds,
         audit,
         stacks=stacks.list if stacks else list,
-        ui=build_stacks_ui(cfg, audit),
+        ui=stacks_ui,
         catalog_ui=build_catalog_ui(cfg, audit),
     )
     servers = web.make_servers()

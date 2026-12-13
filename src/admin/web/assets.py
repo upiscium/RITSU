@@ -6,7 +6,7 @@ textContent / style properties, never as HTML. Without it the tiles simply stay 
 STACKS_JS = r"""'use strict';
 (function () {
   var cards = Array.prototype.slice.call(document.querySelectorAll('a.card[data-stack]'));
-  var REFRESH_MS = 15000;
+  var REFRESH_MS = 10000;
 
   function meter(card, key, info) {
     var m = card.querySelector('.meter[data-k="' + key + '"]');
