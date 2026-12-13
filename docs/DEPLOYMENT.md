@@ -100,9 +100,33 @@ JavaScript は使わない（サーバー描画のみ）。スタック一覧は
 本番は専用VM。ゲートウェイの 8080 は、**2つの前段のアドレスだけ**が受ける（nft の `fronts` セット）:
 LAN の端末は LAN の前段（NPM）を、tailnet の端末は tailnet の共通の前段（NPM）を通る。公開名は、それぞれの側の
 名前（同じ名前を使うなら分割DNS）。`gateway.toml` の `trusted_proxies` と `allowed_hosts` には、2つの前段のアドレスと
-公開名を入れる。管理Webは tailnet 直接と、tailnet の前段経由のみ（LAN からは入れない）で、`allowed_cidrs` は
-管理者の端末のアドレスだけにする（前段の 443 は他のクライアントにも届くため）。前段から管理Webのポートへの接続も、
-tailnet のルールに入れる。
+公開名を入れる。
+
+**管理Web**は、LAN の前段と tailnet の前段のどちらからも入れる（2026-12 から。LAN を基本とする運用方針による）。
+`deploy/` のサンプルは、同一VMのローカルTLSプロキシ経由の構成を前提にしている。前段が別ホストの本番では、次を足す（値は運用側で置き換える）。
+前段では、管理Web用のプロキシホスト（転送先は管理Webの 8443、WebSocket は不要、**「Block Common Exploits」は使わない**）を作る。
+
+```toml
+# /etc/ritsu/admin-web.toml
+binds = ["127.0.0.1:8443", "<tailnet-side address>:8443", "<LAN-side address>:8443"]
+allowed_hosts = ["<admin host name>", "<admin host name on the LAN front>"]
+allowed_cidrs = ["<LAN cidr>", "<tailnet cidr>"]
+trusted_proxies = ["127.0.0.1/32", "<tailnet front>/32", "<LAN front>/32"]  # X-Forwarded-* は、これらの接続元からだけ採用する
+```
+
+```nft
+# /etc/nftables.conf: 前段（fronts）だけが 8443 に届く。クライアントのアドレスは X-Forwarded-For で、allowed_cidrs と突き合わせる
+set fronts { type ipv4_addr; elements = { <LAN front>, <tailnet front> } }
+tcp dport 8443 ip saddr @fronts accept
+```
+
+- **許可範囲**: `allowed_cidrs` は、管理Webを使う端末のアドレス範囲にする（前段の 443 は他のクライアントにも届くため、ここで絞る）。
+  範囲を広げるほど、compose と `.env` を編集できる画面（事実上のコード実行の入口）に到達できる端末が増える。ログイン（パスワード、
+  試行の制限、監査ログ）は、どの範囲でも変わらない。
+- **平文の区間**: 前段から管理Webまでの LAN の区間は HTTP（平文）で、ログインのパスワードと Cookie が流れる。前段と VM が同じ
+  LAN の信頼できる区間であることが前提。許容できないときは、前段からの区間を暗号化する（既知の制限）。
+- **確認**: `curl https://<管理Webの公開名>/login` が 200 になること、許可外の端末が 403（`forbidden`）になること。
+  HTTPS 必須のエラーは、文言が `HTTPS is required` で別になる。拒否は監査ログにも出ない。
 
 ## 上流にクライアントを伝える（`ritsu.mcp.identity`）
 
@@ -127,8 +151,13 @@ VMごと、PVE側で取得する（アプリ側のバックアップ機構は持
 
 ## 更新
 
-新しいタグを `/opt/ritsu/releases/<tag>` に展開して `uv sync --locked`、`current` を張り替え、
-`systemctl restart ritsu-admin-helper ritsu-admin-web ritsu-gateway`（この順）。戻すときは `current` を戻す。
+**依存が変わるとき**（`pyproject.toml` / `uv.lock` が変わる）: 新しいタグを `/opt/ritsu/releases/<tag>` に展開して `uv sync --locked`、
+`current` を張り替え、`systemctl restart ritsu-admin-helper ritsu-admin-web ritsu-gateway`（この順）。戻すときは `current` を戻す。
+
+**依存が変わらないとき**（`uv` や `git` が無いホスト）: 現行のリリースを `cp -a` で新しいディレクトリ（名前は短いコミット SHA）に複製し、
+変更したファイルだけを `git archive <ref> <paths>` の tar で上書きする。`sha256sum -c` で一致を確認し、`.venv/bin/python` で
+`import` を確認してから `ln -sfn` で `current` を張り替える。再起動は、変更したサービスだけでよい（管理Webだけの変更なら
+`ritsu-admin-web` のみ）。変更が `pyproject.toml` / `uv.lock` / `deploy/` に及ぶときは使わない。
 
 ## 実機で分かったこと（テストVMでの受入確認。2026-12）
 
