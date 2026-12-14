@@ -1,6 +1,6 @@
 # RITSU Roadmap
 
-Status: **Epic #18 complete in v0.1.0-rc.1** (revision `v1-2026-11-29`). Items below are the record of what was done; what remains is under "Future Work".
+Status: **Epic #18 complete (v0.1.0 GA; current v0.1.1)** (revision `v1-2026-11-29`). Items below are the record of what was done; what remains is under "Future Work".
 旧 Core v0.1 ロードマップは [history/CORE-V0.1-ROADMAP.md](history/CORE-V0.1-ROADMAP.md)（現行ではない）。
 
 各項目の実装は、Issue ごとの Task 契約と Human 承認に従う。本ロードマップは一括実装の権限を与えない。

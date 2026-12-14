@@ -1,6 +1,6 @@
 [project]
 name = "ritsu"
-version = "0.1.0"
+version = "0.1.1"
 description = "A standard Python project managed by uv and Nix"
 readme = "README.md"
 requires-python = ">=3.11"

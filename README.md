@@ -2,7 +2,7 @@
 
 **MCP サーバ統合・公開基盤** — 自作 MCP サーバを登録・カタログ化し、認証付きでクライアントへ公開・運用管理する。
 
-> **Status: v0.1.0-rc.1**（設計 revision `v1-2026-11-29`、Epic #18）。ゲートウェイ、レジストリ／カタログ、クライアントとトークン、管理 WebUI、配置キットを実装済みで、専用VMで稼働している。範囲外・既知の制約は、下の「Known limitations」と [docs/ROADMAP.md](docs/ROADMAP.md)。
+> **Status: v0.1.1**（設計 revision `v1-2026-11-29`、Epic #18）。ゲートウェイ、レジストリ／カタログ、クライアントとトークン、管理 WebUI、配置キットを実装済みで、専用VMで稼働している。範囲外・既知の制約は、下の「Known limitations」と [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## Purpose
 
